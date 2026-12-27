@@ -68,7 +68,6 @@ async function sandbox(extra = {}) {
   }
   await mkdir(join(env.XDG_DATA_HOME, 'opencode'), { recursive: true })
   await mkdir(join(env.XDG_CONFIG_HOME, 'opencode'), { recursive: true })
-  await writeFile(join(env.XDG_DATA_HOME, 'opencode', 'auth.json'), '{"openrouter":{"type":"api","key":"k"}}')
   await writeFile(join(env.XDG_CONFIG_HOME, 'opencode', 'opencode.jsonc'), '{"model":"openrouter/x"}')
   return { env, home }
 }
@@ -358,4 +357,21 @@ test('cancel --all reports an empty running set without an empty successful comm
   const r = await cli(s.env, s.home, ['cancel', '--all'])
   assert.equal(r.code, 0)
   assert.match(r.stdout, /nothing.*running|nothing.*cancel/i)
+})
+
+test('cancel stops a live worker behind a record already marked cancelled', async (t) => {
+  const s = await sandbox()
+  const job = await record(s.env)
+  const workerToken = 'leftover-worker-token'
+  const worker = spawnTracked(t, process.execPath, [
+    '-e', 'setInterval(() => {}, 1000)', '--', '--opencode-job-worker', job.id, workerToken,
+  ])
+  await writeFile(join(jobDir(job.id, s.env), 'worker-owner.json'), JSON.stringify({
+    jobId: job.id, pid: worker.pid, workerToken,
+  }))
+  await updateJob(job.id, { state: 'cancelled', endedAt: Date.now(), pid: worker.pid }, s.env)
+  const r = await cli(s.env, s.home, ['cancel', job.id])
+  assert.match(r.stdout, /^Cancelled task/)
+  assert.equal(isAlive(worker.pid), false)
+  assert.match((await cli(s.env, s.home, ['cancel', job.id])).stdout, /already finished/)
 })

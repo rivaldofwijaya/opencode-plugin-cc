@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { resolveScope, sizeChange, collectDiff, repoRoot } from './git.mjs'
 import { loadPrompt } from './prompts.mjs'
 import { readJob, readResult } from './tracked-jobs.mjs'
@@ -8,10 +8,16 @@ import { CompanionError, REVIEW_AGENT } from './doctor.mjs'
 
 export { REVIEW_AGENT }
 
-export const REVIEW_TOOLS = {
-  read: true, grep: true, glob: true, list: true,
-  edit: false, write: false, patch: false, bash: false, webfetch: false,
-}
+// Session rules are applied after the agent's and the repository's own, so a
+// reviewed project cannot grant itself more. Later rules win; a denied tool is
+// not even offered to the model.
+export const REVIEW_PERMISSIONS = [
+  { action: '*', resource: '*', effect: 'deny' },
+  ...['read', 'grep', 'glob'].map((action) => ({ action, resource: '*', effect: 'allow' })),
+  { action: 'read', resource: '*.env', effect: 'deny' },
+  { action: 'read', resource: '*.env.*', effect: 'deny' },
+  { action: 'read', resource: '*.env.example', effect: 'allow' },
+]
 
 export function neutralizePromptDelimiters(value) {
   return String(value).replaceAll('<', '＜').replaceAll('>', '＞')
@@ -48,7 +54,10 @@ export async function prepareReview({
       ...vars,
       ...(adversarial ? { FOCUS: neutralizePromptDelimiters(focusText || '(none given)') } : {}),
     })
-  return { prompt, root, scope: resolved.scope, base: resolved.base, size, truncated: diff.truncated }
+  // The prompt differs on every run because of its nonce; the fingerprint only
+  // changes when the reviewed change does.
+  const fingerprint = createHash('sha256').update(`${root}\0${diff.text}`).digest('hex')
+  return { prompt, fingerprint, root, scope: resolved.scope, base: resolved.base, size, truncated: diff.truncated }
 }
 
 export async function finishReview({ jobId, env, scope, base, truncated }) {

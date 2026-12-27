@@ -157,11 +157,11 @@ export function renderJobResult(job, resultText, { formatted = false } = {}) {
 }
 
 export function renderDoctor(report) {
-  const mark = ok => (ok ? 'ok  ' : 'GAP ')
+  const mark = ok => (ok === null ? '--  ' : ok ? 'ok  ' : 'GAP ')
   const lines = ['opencode doctor', '']
   lines.push(`${mark(report.binary.ok)} binary      ${report.binary.path ?? 'not found'}${report.binary.source ? ` (via ${report.binary.source})` : ''}`)
-  lines.push(`${mark(report.version.ok)} version     ${report.version.value ?? 'unknown'} (floor ${report.version.floor})`)
-  lines.push(`${mark(report.auth.ok)} auth        ${report.auth.providers.length ? report.auth.providers.join(', ') : 'no providers configured'}`)
+  lines.push(`${mark(report.version.ok)} version     ${report.version.value ?? 'unknown'} (needs >=${report.version.floor} <${report.version.unsupportedFrom})`)
+  lines.push(`${mark(report.auth.ok)} auth        ${report.auth.detail}`)
   lines.push(`${mark(report.model.ok)} model       ${report.model.value ?? 'no default model'}${report.model.source ? ` (${report.model.source}: ${report.model.path})` : ''}`)
   lines.push(`${mark(report.server.ok)} server      ${report.server.detail}`)
   lines.push('')

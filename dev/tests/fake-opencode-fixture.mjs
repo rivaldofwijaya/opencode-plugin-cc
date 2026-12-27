@@ -5,141 +5,25 @@ import { join } from 'node:path'
 
 const argv = process.argv.slice(2)
 const fault = process.env.FAKE_OPENCODE_FAULT || ''
-const version = process.env.FAKE_OPENCODE_VERSION || '1.18.11'
-const USER_MESSAGE_ID = 'msg_fake_user'
+const version = process.env.FAKE_OPENCODE_VERSION || '2.6.7'
 const ASSISTANT_MESSAGE_ID = 'msg_fake_1'
-const USER_PART_ID = 'prt_fake_user'
-const REASONING_PART_ID = 'prt_fake_reasoning'
-const TEXT_PART_ID = 'prt_fake_text'
-const STEP_FINISH_PART_ID = 'prt_fake_step_finish'
+const FINDINGS = '{"findings":[{"file":"src/a.js","line":10,"severity":"high","confidence":"high","body":"Null deref."}]}'
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+// opencode 2 events, as /api/event sends them. sessionID and
+// assistantMessageID are filled in on replay.
 const DEFAULT_SCRIPT = [
-  {
-    type: 'message.updated',
-    properties: { info: { id: USER_MESSAGE_ID, role: 'user' } },
-  },
-  {
-    type: 'message.part.updated',
-    properties: {
-      part: {
-        id: USER_PART_ID,
-        messageID: USER_MESSAGE_ID,
-        type: 'text',
-        text: 'review',
-      },
-    },
-  },
-  {
-    type: 'message.updated',
-    properties: {
-      info: {
-        id: ASSISTANT_MESSAGE_ID,
-        role: 'assistant',
-        tokens: { input: 0, output: 0 },
-      },
-    },
-  },
-  {
-    type: 'message.part.delta',
-    properties: {
-      messageID: ASSISTANT_MESSAGE_ID,
-      partID: REASONING_PART_ID,
-      field: 'text',
-      delta: 'checking the changed file',
-    },
-  },
-  {
-    type: 'message.part.delta',
-    properties: {
-      messageID: ASSISTANT_MESSAGE_ID,
-      partID: REASONING_PART_ID,
-      field: 'text',
-      delta: ' before answering',
-    },
-  },
-  {
-    type: 'message.part.updated',
-    properties: {
-      part: {
-        id: REASONING_PART_ID,
-        messageID: ASSISTANT_MESSAGE_ID,
-        type: 'reasoning',
-        text: 'checking the changed file before answering',
-      },
-    },
-  },
-  {
-    type: 'message.part.updated',
-    properties: {
-      part: {
-        id: TEXT_PART_ID,
-        messageID: ASSISTANT_MESSAGE_ID,
-        type: 'text',
-        text: '',
-      },
-    },
-  },
-  {
-    type: 'message.part.delta',
-    properties: {
-      messageID: ASSISTANT_MESSAGE_ID,
-      partID: TEXT_PART_ID,
-      field: 'text',
-      delta: '{"findings":[',
-    },
-  },
-  {
-    type: 'message.part.delta',
-    properties: {
-      messageID: ASSISTANT_MESSAGE_ID,
-      partID: TEXT_PART_ID,
-      field: 'text',
-      delta: '{"file":"src/a.js","line":10,"severity":"high","confidence":"high","body":"Null deref."}',
-    },
-  },
-  {
-    type: 'message.part.delta',
-    properties: {
-      messageID: ASSISTANT_MESSAGE_ID,
-      partID: TEXT_PART_ID,
-      field: 'text',
-      delta: ']}',
-    },
-  },
-  {
-    type: 'message.part.updated',
-    properties: {
-      part: {
-        id: TEXT_PART_ID,
-        messageID: ASSISTANT_MESSAGE_ID,
-        type: 'text',
-        text: '{"findings":[{"file":"src/a.js","line":10,"severity":"high","confidence":"high","body":"Null deref."}]}',
-      },
-    },
-  },
-  {
-    type: 'message.part.updated',
-    properties: {
-      part: {
-        id: STEP_FINISH_PART_ID,
-        messageID: ASSISTANT_MESSAGE_ID,
-        type: 'step-finish',
-        tokens: { total: 20, input: 12, output: 8, reasoning: 3 },
-      },
-    },
-  },
-  {
-    type: 'message.updated',
-    properties: {
-      info: {
-        id: ASSISTANT_MESSAGE_ID,
-        role: 'assistant',
-        tokens: { total: 20, input: 12, output: 8, reasoning: 3 },
-      },
-    },
-  },
-  { type: 'session.idle', properties: {} },
+  { type: 'session.execution.started', data: {} },
+  { type: 'session.step.started', data: {} },
+  { type: 'session.reasoning.delta', data: { ordinal: 0, delta: 'checking the changed file' } },
+  { type: 'session.reasoning.ended', data: { ordinal: 0, text: 'checking the changed file' } },
+  { type: 'session.text.started', data: { ordinal: 1 } },
+  { type: 'session.text.delta', data: { ordinal: 1, delta: FINDINGS.slice(0, 13) } },
+  { type: 'session.text.delta', data: { ordinal: 1, delta: FINDINGS.slice(13, -2) } },
+  { type: 'session.text.delta', data: { ordinal: 1, delta: FINDINGS.slice(-2) } },
+  { type: 'session.text.ended', data: { ordinal: 1, text: FINDINGS } },
+  { type: 'session.step.ended', data: { finish: 'stop', tokens: { input: 12, output: 8, reasoning: 3 } } },
+  { type: 'session.execution.succeeded', data: {} },
 ]
 
 function loadScript() {
@@ -158,22 +42,12 @@ function flag(name, fallback) {
   return index !== -1 && argv[index + 1] !== undefined ? argv[index + 1] : fallback
 }
 
-function authPath() {
-  const dataHome = process.env.XDG_DATA_HOME || join(process.env.HOME || '', '.local', 'share')
-  return join(dataHome, 'opencode', 'auth.json')
-}
+const list = (value) => value.split(',').map((entry) => entry.trim()).filter(Boolean)
 
-function authProviders() {
-  try {
-    const auth = JSON.parse(readFileSync(authPath(), 'utf8'))
-    if (!auth || typeof auth !== 'object' || Array.isArray(auth)) return []
-    return Object.keys(auth)
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error
-    const override = process.env.FAKE_OPENCODE_PROVIDERS
-    return override ? override.split(',').map((provider) => provider.trim()).filter(Boolean) : []
-  }
-}
+const providerNames = () => list(process.env.FAKE_OPENCODE_PROVIDERS ?? 'openrouter,fake')
+
+// An unset list offers whatever model the sandbox configured.
+const anyModel = process.env.FAKE_OPENCODE_MODELS === undefined
 
 function agentNames() {
   const configured = process.env.FAKE_OPENCODE_AGENTS
@@ -181,6 +55,26 @@ function agentNames() {
     .split(',')
     .map((name) => name.trim())
     .filter(Boolean)
+}
+
+function configuredModel() {
+  const base = process.env.XDG_CONFIG_HOME || join(process.env.HOME || '', '.config')
+  for (const path of [
+    ...['opencode.json', 'opencode.jsonc'].map((name) => join(process.env.HOME || '', name)),
+    ...['opencode.json', 'opencode.jsonc'].map((name) => join(base, 'opencode', name)),
+  ]) {
+    try {
+      const { model } = JSON.parse(readFileSync(path, 'utf8'))
+      if (model) return [model]
+    } catch { /* absent or not plain JSON */ }
+  }
+  return []
+}
+
+async function readBody(req) {
+  let text = ''
+  for await (const chunk of req) text += chunk
+  return text ? JSON.parse(text) : {}
 }
 
 function recordRequest(request) {
@@ -206,15 +100,7 @@ if (fault === 'partial-then-fail') {
 }
 
 if (argv.includes('--version')) {
-  process.stdout.write((fault === 'old-version' ? '1.17.0' : version) + '\n')
-  process.exit(0)
-}
-
-if (argv[0] === 'auth' && argv[1] === 'list') {
-  const providers = authProviders()
-  process.stdout.write(`┌  Credentials ${authPath()}\n│\n`)
-  for (const provider of providers) process.stdout.write(`●  ${provider} api\n│\n`)
-  process.stdout.write(`└  ${providers.length} credentials\n`)
+  process.stdout.write((fault === 'old-version' ? '2.6.6' : version) + '\n')
   process.exit(0)
 }
 
@@ -241,7 +127,7 @@ if (argv[0] === 'serve') {
   let disconnectInjected = false
 
   function broadcast(payload) {
-    const frame = `data: ${JSON.stringify({ payload: { id: 'evt_fake', ...payload } })}\n\n`
+    const frame = `data: ${JSON.stringify({ id: 'evt_fake', ...payload })}\n\n`
     for (const response of listeners) {
       if (response.destroyed) continue
       if (fault === 'partial-line') {
@@ -254,6 +140,12 @@ if (argv[0] === 'serve') {
     }
   }
 
+  function finish(session, outcome) {
+    session.running = false
+    session.outcome = outcome
+    session.idle = Date.now()
+  }
+
   async function replay(sessionID) {
     const session = sessions.get(sessionID)
     if (!session || session.replaying) return
@@ -261,53 +153,24 @@ if (argv[0] === 'serve') {
     try {
       for (const event of script) {
         if (session.aborted) {
-          broadcast({
-            type: 'session.error',
-            properties: { sessionID, error: { name: 'MessageAbortedError' } },
-          })
+          finish(session, 'interrupted')
+          broadcast({ type: 'session.execution.interrupted', data: { sessionID, reason: 'user' } })
           return
         }
 
-        const properties = { sessionID, ...event.properties }
-        if (event.type === 'message.updated') {
-          properties.info = {
-            id: ASSISTANT_MESSAGE_ID,
-            role: 'assistant',
-            ...properties.info,
-            sessionID: properties.info?.sessionID ?? sessionID,
-          }
-        }
-        if (event.type === 'message.part.delta') {
-          properties.messageID ??= ASSISTANT_MESSAGE_ID
-          properties.partID ??= TEXT_PART_ID
-          properties.field ??= 'text'
-        }
-        if (event.type === 'message.part.updated') {
-          properties.part = {
-            id: TEXT_PART_ID,
-            messageID: ASSISTANT_MESSAGE_ID,
-            sessionID,
-            type: 'text',
-            ...properties.part,
-            sessionID: properties.part?.sessionID ?? sessionID,
-          }
-        }
-        if (fault === 'malformed-json' && event.type === 'message.part.delta') {
-          properties.delta = 'not json at all'
-        }
-        broadcast({ type: event.type, properties })
+        const data = { sessionID, assistantMessageID: ASSISTANT_MESSAGE_ID, ...event.data }
+        if (fault === 'malformed-json' && event.type === 'session.text.delta') data.delta = 'not json at all'
+        if (event.type === 'session.text.ended') session.text = data.text
+        const outcome = event.type.match(/^session\.execution\.(succeeded|failed|interrupted)$/)?.[1]
+        if (outcome) finish(session, outcome)
+        broadcast({ type: event.type, data })
 
-        if (
-          fault === 'sse-disconnect'
-          && !disconnectInjected
-          && event.type === 'message.part.delta'
-        ) {
+        if (fault === 'sse-disconnect' && !disconnectInjected && event.type === 'session.text.delta') {
           disconnectInjected = true
           for (const response of listeners) {
             response.destroy()
             listeners.delete(response)
           }
-          break
         }
         await sleep(Number(process.env.FAKE_OPENCODE_EVENT_DELAY_MS || 5))
       }
@@ -323,52 +186,77 @@ if (argv[0] === 'serve') {
       res.end(JSON.stringify(body))
     }
 
-    if (url.pathname === '/doc' && req.method === 'GET') {
+    if (url.pathname === '/api/info' && req.method === 'GET') {
       if (fault === 'no-health') return send(503, { error: 'health unavailable' })
-      return send(200, { openapi: '3.0.0', paths: { '/session': {}, '/global/event': {} } })
+      return send(200, { version, pid: process.pid, urls: [] })
     }
 
-    if (url.pathname === '/agent' && req.method === 'GET') {
-      return send(200, agentNames().map((name) => ({ name })))
+    if (url.pathname === '/api/agent') return send(200, { data: agentNames().map((id) => ({ id, name: id })) })
+    if (url.pathname === '/api/provider') {
+      return send(200, { data: providerNames().map((id) => ({ id, activation: 'enabled' })) })
+    }
+    if (url.pathname === '/api/model') {
+      const models = anyModel ? configuredModel() : list(process.env.FAKE_OPENCODE_MODELS)
+      return send(200, { data: models.map((name) => ({ providerID: name.split('/')[0], id: name.slice(name.indexOf('/') + 1), enabled: true })) })
     }
 
-    if (url.pathname === '/global/event' && req.method === 'GET') {
+    if (url.pathname === '/api/event' && req.method === 'GET') {
       res.writeHead(200, {
         'content-type': 'text/event-stream',
         'cache-control': 'no-cache',
         connection: 'keep-alive',
       })
-      res.write(`data: ${JSON.stringify({ payload: { id: 'evt_fake', type: 'server.connected', properties: {} } })}\n\n`)
+      res.write(`data: ${JSON.stringify({ id: 'evt_fake', type: 'server.connected', data: {} })}\n\n`)
       listeners.add(res)
       req.on('close', () => listeners.delete(res))
-      if (fault === 'sse-disconnect') {
-        const pending = [...sessions.entries()].find(([, session]) => session.prompted && !session.replaying)
-        if (pending) void replay(pending[0])
-      }
       return
     }
 
-    if (url.pathname === '/session' && req.method === 'POST') {
-      const id = `ses_fake_${sessions.size + 1}`
-      sessions.set(id, { aborted: false })
-      recordRequest({ type: 'session-create', sessionID: id })
-      req.resume()
-      return send(200, { id, directory: process.cwd(), time: { created: 0, updated: 0 } })
+    if (url.pathname === '/api/session/active') {
+      const running = [...sessions].filter(([, session]) => session.running).map(([id]) => [id, { type: 'running' }])
+      return send(200, { data: Object.fromEntries(running) })
     }
 
-    const match = url.pathname.match(/^\/session\/([^/]+)\/(prompt_async|abort)$/)
-    if (match && req.method === 'POST') {
+    if (url.pathname === '/api/session' && req.method === 'GET') return send(200, { data: [] })
+
+    if (url.pathname === '/api/session' && req.method === 'POST') {
+      const id = `ses_fake_${sessions.size + 1}`
+      sessions.set(id, {})
+      return readBody(req).then((body) => {
+        recordRequest({ type: 'session-create', sessionID: id, body })
+        send(200, { data: { id, ...body } })
+      })
+    }
+
+    const match = url.pathname.match(/^\/api\/session\/([^/]+)(?:\/(prompt|interrupt|message|model|agent))?$/)
+    if (match) {
       const [, id, action] = match
-      if (!sessions.has(id)) sessions.set(id, { aborted: false, prompted: false, replaying: false })
-      recordRequest({ type: action === 'prompt_async' ? 'prompt' : 'abort', sessionID: id })
-      req.resume()
-      if (action === 'abort') {
-        sessions.get(id).aborted = true
-        return send(200, true)
+      if (!sessions.has(id)) sessions.set(id, {})
+      const session = sessions.get(id)
+      if (req.method === 'GET' && !action) {
+        return send(200, { data: { id, outcome: session.outcome, time: { idle: session.idle } } })
       }
-      sessions.get(id).prompted = true
-      void replay(id)
-      return send(200, { messageID: ASSISTANT_MESSAGE_ID })
+      if (action === 'message') {
+        const answer = { id: ASSISTANT_MESSAGE_ID, type: 'assistant', content: [{ type: 'text', text: session.text ?? '' }] }
+        return send(200, { data: [answer, { id: 'msg_fake_user', type: 'user' }], cursor: {} })
+      }
+      return readBody(req).then((body) => {
+        if (action === 'interrupt') {
+          recordRequest({ type: 'abort', sessionID: id })
+          session.aborted = true
+          return send(200, { interrupted: Boolean(session.running) })
+        }
+        recordRequest({ type: action ?? 'session-update', sessionID: id, body })
+        if (action !== 'prompt') {
+          res.writeHead(204)
+          return res.end()
+        }
+        if (body.resume !== false) {
+          Object.assign(session, { running: true, aborted: false })
+          void replay(id)
+        }
+        return send(200, { data: { id: 'msg_fake_user', time: { created: Date.now() } } })
+      })
     }
 
     return send(404, { error: 'not found' })
@@ -377,7 +265,7 @@ if (argv[0] === 'serve') {
   const start = async () => {
     if (fault === 'slow-start') await sleep(Number(process.env.FAKE_OPENCODE_START_DELAY_MS || 3000))
     server.listen(port, hostname, () => {
-      process.stdout.write(`opencode server listening on http://${hostname}:${server.address().port}\n`)
+      process.stdout.write(`server listening on http://${hostname}:${server.address().port}\n`)
     })
   }
   void start()

@@ -89,21 +89,20 @@ test("runtime separates a session-invisible job from a dead owner", () => {
     "must open the triage",
   );
   assert.ok(
-    text.includes("Run `status`, `result`, or `cancel` from the session that started the job."),
+    normalise(text).includes("Run `status`, `result`, or `cancel` from the session that started the job."),
     "must send the caller back to the initiating session first",
   );
   assert.ok(
-    text.includes("Answer the session question first."),
+    text.includes("answer the session question first"),
     "the session question must still come before repair",
   );
-  assert.ok(
-    text.includes(
-      "`status` cannot tell this case apart from the one\n  above by itself",
-    ),
+  assert.match(
+    normalise(text),
+    /`status` prints the last-known state, not a live pid check/,
     "must say status cannot distinguish a dead owner from a still-running job",
   );
   assert.ok(
-    text.includes("`repair` is how you check, not something to defer"),
+    normalise(text).includes("Run `repair` to settle it."),
     "repair must be the stated way to settle the owner-gone case",
   );
   assert.ok(
@@ -111,7 +110,7 @@ test("runtime separates a session-invisible job from a dead owner", () => {
     "the live-broker guarantee must survive",
   );
   assert.ok(
-    text.includes("rather than treating a dropped client stream as"),
+    normalise(text).includes("A dropped SSE stream is not the end of it"),
     "the SSE reconnection explanation must survive",
   );
 });

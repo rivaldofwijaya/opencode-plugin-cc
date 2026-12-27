@@ -1,8 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises'
+import { cp, mkdtemp, mkdir, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { run } from '../../../src/lib/process.mjs'
 import { parseArgs } from '../../../src/lib/args.mjs'
@@ -36,7 +36,6 @@ async function env(extra = {}) {
   }
   await mkdir(join(e.XDG_DATA_HOME, 'opencode'), { recursive: true })
   await mkdir(join(e.XDG_CONFIG_HOME, 'opencode'), { recursive: true })
-  await writeFile(join(e.XDG_DATA_HOME, 'opencode', 'auth.json'), '{"openrouter":{"type":"api","key":"k"}}')
   await writeFile(join(e.XDG_CONFIG_HOME, 'opencode', 'opencode.jsonc'), '{"model":"openrouter/x"}')
   return { env: e, home }
 }
@@ -45,8 +44,22 @@ test('--help exits 0 and lists the verbs that exist now', async () => {
   const e = await env()
   const r = await run(process.execPath, [companion, '--help'], { env: e.env })
   assert.equal(r.code, 0)
-  for (const v of ['doctor', 'review', 'adversarial-review', 'review-size', 'task', 'task-resume-candidate', 'transfer', 'status', 'result', 'cancel', 'set-key', 'set-model', 'models', 'gate', 'repair']) {
+  for (const v of ['doctor', 'review', 'adversarial-review', 'review-size', 'task', 'task-resume-candidate', 'transfer', 'status', 'result', 'cancel', 'set-model', 'models', 'gate', 'repair']) {
     assert.match(r.stdout, new RegExp(`\\b${v.replace('-', '\\-')}\\b`), v)
+  }
+})
+
+test('the companion runs from an install path with a space or a symlink', async () => {
+  const e = await env()
+  const dir = join(await mkdtemp(join(tmpdir(), 'occli-')), 'with space')
+  await mkdir(dir)
+  for (const part of ['src', 'schemas']) {
+    await cp(join(dirname(companion), '..', part), join(dir, part), { recursive: true })
+  }
+  await symlink(dirname(companion), join(dir, 'link'))
+  for (const root of ['src', 'link']) {
+    const r = await run(process.execPath, [join(dir, root, 'opencode-companion.mjs'), '--help'], { env: e.env })
+    assert.match(r.stdout, /Verbs:/, root)
   }
 })
 

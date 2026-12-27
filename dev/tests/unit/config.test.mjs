@@ -80,3 +80,9 @@ test('setModel creates a new config with $schema', async () => {
   assert.equal(out.$schema, CONFIG_SCHEMA_URL)
   assert.equal(out.model, 'openrouter/x')
 })
+
+test('resolveDefaultModel reads the object form with a variant', async () => {
+  const s = await sandbox()
+  await writeFile(join(s.globalDir, 'opencode.json'), '{"model":{"providerID":"a","model":"b/c","variant":"high"}}')
+  assert.equal((await resolveDefaultModel({ env: s.env, cwd: s.cwd })).model, 'a/b/c#high')
+})

@@ -9,7 +9,10 @@ Arguments: $ARGUMENTS
 If the user passed `--gate on|off`, run
 `node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" gate --on` or
 `node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" gate --off`, print
-stdout verbatim, and stop. If they passed `--status`, run
+stdout verbatim, and stop. When turning it on, add that each turn that changes
+code then costs one model review and can take up to about two minutes.
+
+If they passed `--status`, run
 `node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" doctor`, print
 stdout verbatim, and stop. If they passed `--repair`, run
 `node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" repair`, print
@@ -28,27 +31,39 @@ Read the JSON report. If `ok` is true, run
 `node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" doctor`, print that
 stdout verbatim, and stop — everything is already configured.
 
-**2. Binary gap.** If `binary.ok` is false, tell the user how to install opencode
-for their platform and stop. Do not attempt the install yourself.
+**2. Binary or version gap.** If `binary.ok` or `version.ok` is false, show the
+reported gap, tell the user how to install a supported opencode release for their
+platform, and stop. Do not attempt the install yourself.
 
-**3. Auth gap.** If `auth.ok` is false, ask with `AskUserQuestion` which provider
-to configure. Present already-reachable options first, in this order: a provider
-already listed in `auth.providers`; a provider named in `auth.envHints` (its key
-is already in the environment); a local Ollama if `http://127.0.0.1:11434`
-answers.
+**3. Provider gap.** `auth.providers` lists the providers opencode can use now.
+If `auth.ok` is false, or the user wants a provider that is not listed, ask with
+`AskUserQuestion` which one to use. Offer what is already reachable first: a
+provider in `auth.providers`; one named in `auth.envHints` (its key is already in
+the environment); a local Ollama if `http://127.0.0.1:11434` answers.
 
-For an API-key provider, print the provider's key page URL, note that credentials
-live in `${XDG_DATA_HOME:-$HOME/.local/share}/opencode/auth.json`, and give the
-user this exact command to run themselves with a `!` prefix so the output lands
-in the conversation:
+- **Listed, or key in the environment:** no login is needed. Go to step 4.
+- **Ollama:** no login is needed. With the user's agreement, add this to their
+  opencode config, with one `models` entry per pulled model, then go to step 4:
 
-`!node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" set-key --provider <provider> --key <API_KEY>`
+  ```json
+  "providers": {
+    "ollama": {
+      "package": "@ai-sdk/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:11434/v1" },
+      "models": { "<model>": { "capabilities": { "tools": true } } }
+    }
+  }
+  ```
 
-Never ask the user to paste the key to you, never read `auth.json`, and never
-echo a key. For OAuth or device-code providers, tell them to run
-`opencode auth login` interactively instead.
+- **Any other provider:** print its key page URL if it uses API keys, and ask the
+  user to run `opencode auth login` in a separate terminal, then re-run
+  `/opencode:setup`. Not with a `!` prefix: that puts what they type into this
+  conversation.
 
-**4. Model gap.** If `model.ok` is false, run
+Never ask the user to paste the key to you, never run `opencode auth export`, and
+never echo a key.
+
+**4. Model gap.** If `model.ok` is false, or step 3 sent you here, run
 `node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" models --provider <provider>` and ask with
 `AskUserQuestion` which model to use, populating the options from that real list.
 Then run:
@@ -57,9 +72,11 @@ Then run:
 
 Use `--scope project` instead only if the user asked for a repo-local setting.
 
-**5. Verify.** `set-key` and `set-model` re-run doctor themselves. Print their
-stdout verbatim. Never assert that setup succeeded on the basis of a write you
-have not seen verified by a fresh doctor report.
+**5. Verify.** Run
+`node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" doctor` and print its
+stdout verbatim. The report `set-model` prints does not start the server, so it
+cannot tell whether the provider works. Never assert that setup succeeded without
+a fresh full doctor report.
 
 For these companion calls, exit code `1` is a reported gap, `2` is an invalid
 invocation, and `3` is an unexpected crash. Preserve companion stdout verbatim

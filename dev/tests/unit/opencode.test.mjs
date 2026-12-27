@@ -4,8 +4,8 @@ import { mkdtemp, writeFile, chmod, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  MIN_VERSION, compareVersions, meetsFloor, resolveBinary, clearBinaryCache,
-  buildRunArgs, buildServeArgs
+  MIN_VERSION, UNSUPPORTED_FROM, compareVersions, isSupported, meetsFloor, resolveBinary, clearBinaryCache,
+  buildServeArgs
 } from '../../../src/lib/opencode.mjs'
 
 async function fakeBin(dir, name = 'opencode') {
@@ -22,8 +22,8 @@ test('compareVersions orders correctly', () => {
 })
 
 test('meetsFloor uses MIN_VERSION', () => {
-  assert.equal(MIN_VERSION, '1.18.0')
-  assert.equal(meetsFloor('1.18.11'), true)
+  assert.equal(MIN_VERSION, '2.6.7')
+  assert.equal(meetsFloor('2.6.10'), true)
   assert.equal(meetsFloor('1.17.9'), false)
 })
 
@@ -107,36 +107,37 @@ test('PATH uses the earliest entry with an executable', async () => {
 test('missing binary throws a named error', async () => {
   clearBinaryCache()
   await assert.rejects(
-    () => resolveBinary({ env: { PATH: '/nonexistent', HOME: '/nonexistent' } }),
+    () => resolveBinary({ env: { PATH: '/nonexistent', HOME: '/nonexistent' }, systemPaths: [] }),
     /opencode binary not found/
   )
 })
 
+test('system install paths are the fallback after PATH and HOME', async () => {
+  clearBinaryCache()
+  const p = await fakeBin(await mkdtemp(join(tmpdir(), 'ocsys-')))
+  const systemPaths = [{ path: p, source: 'homebrew' }]
+  assert.deepEqual(
+    await resolveBinary({ env: { PATH: '/nonexistent', HOME: '/nonexistent' }, systemPaths }),
+    { path: p, source: 'homebrew' },
+  )
+})
+
+test('an unusable OPENCODE_BIN is an error, never a silent fallback', async () => {
+  clearBinaryCache()
+  const d = await mkdtemp(join(tmpdir(), 'ocbin-'))
+  await fakeBin(d)
+  await assert.rejects(
+    () => resolveBinary({ env: { OPENCODE_BIN: '/nonexistent/opencode', PATH: d, HOME: '/nonexistent' } }),
+    /opencode binary not found: OPENCODE_BIN is set to \/nonexistent\/opencode/,
+  )
+})
+
+test('isSupported accepts opencode 2 from the tested release on', () => {
+  assert.equal(UNSUPPORTED_FROM, '3.0.0')
+  for (const version of ['1.19.6', '2.6.6', '3.0.0']) assert.equal(isSupported(version), false, version)
+  for (const version of ['2.6.7', '2.10.0']) assert.equal(isSupported(version), true, version)
+})
+
 test('buildServeArgs defaults to an ephemeral loopback port', () => {
   assert.deepEqual(buildServeArgs(), ['serve', '--port', '0', '--hostname', '127.0.0.1'])
-})
-
-test('buildRunArgs emits --auto and --dir by default and nothing optional', () => {
-  assert.deepEqual(buildRunArgs({ dir: '/repo' }), ['run', '--dir', '/repo', '--auto'])
-})
-
-test('buildRunArgs maps model, variant, agent, session, fork, pure', () => {
-  const a = buildRunArgs({
-    dir: '/repo', model: 'openrouter/x', variant: 'high', agent: 'general',
-    session: 'ses_1', fork: true, pure: true
-  })
-  assert.deepEqual(a, [
-    'run', '--dir', '/repo', '--auto', '--pure',
-    '-m', 'openrouter/x', '--variant', 'high', '--agent', 'general',
-    '--session', 'ses_1', '--fork'
-  ])
-})
-
-test('buildRunArgs accepts --effort as an alias for --variant, variant wins', () => {
-  assert.deepEqual(buildRunArgs({ dir: '/r', effort: 'high' }), ['run', '--dir', '/r', '--auto', '--variant', 'high'])
-  assert.deepEqual(buildRunArgs({ dir: '/r', effort: 'low', variant: 'max' }), ['run', '--dir', '/r', '--auto', '--variant', 'max'])
-})
-
-test('buildRunArgs can disable auto', () => {
-  assert.deepEqual(buildRunArgs({ dir: '/r', auto: false }), ['run', '--dir', '/r'])
 })

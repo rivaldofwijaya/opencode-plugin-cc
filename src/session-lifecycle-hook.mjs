@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { registerSession, unregisterSession, pruneStale } from './lib/tracked-jobs.mjs'
 import { addSessionRef, releaseRef, reapOrphans } from './lib/broker-lifecycle.mjs'
-import { cancelAll } from './lib/job-control.mjs'
 import { installHookSafety, logHookFailureBounded, readPayload, withTimeout } from './lib/hook-io.mjs'
 import { refsPath } from './lib/broker-endpoint.mjs'
 import { readJson } from './lib/state.mjs'
@@ -38,15 +37,9 @@ async function releaseSessionRefIfOwned(ccSessionId) {
 }
 
 async function handleSessionEnd(ccSessionId) {
+  // Background jobs outlive the session. Their records stay `running` because
+  // that is what they are, and each worker's own holder keeps the broker up.
   const errors = []
-
-  try {
-    // SessionEnd records cancellation but does not terminate live detached
-    // work; its PID holder remains protected until that worker releases it.
-    await cancelAll(ccSessionId, process.env, { preserveLive: true })
-  } catch (error) {
-    errors.push(error)
-  }
 
   try {
     // The lifecycle holder has a stable, session-scoped token. Inspect it

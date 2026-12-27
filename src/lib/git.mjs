@@ -1,10 +1,12 @@
 import { join } from 'node:path'
-import { readFile, stat } from 'node:fs/promises'
+import { lstat, readFile, readlink } from 'node:fs/promises'
 import { run } from './process.mjs'
 
 const DEFAULT_TIMEOUT_MS = 30_000
 const DIFF_TIMEOUT_MS = 60_000
 const MAX_UNTRACKED_BYTES = 64 * 1024
+// The user's diff.external and color settings would corrupt the patch text.
+const DIFF_ARGS = ['diff', '--no-ext-diff', '--no-color']
 const TRUNCATION_MARKER = '\n\n[diff truncated]\n'
 
 async function git(args, { cwd = process.cwd(), env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
@@ -81,6 +83,18 @@ export async function defaultBase(cwd = process.cwd(), env = process.env) {
   return null
 }
 
+// Branch scope covers everything since the branch point, committed or not, so
+// a review before the commit sees the edits it was asked about.
+async function mergeBase(cwd, base, env) {
+  const args = ['merge-base', base, 'HEAD']
+  return requireGitSuccess(args, await git(args, { cwd, env })).stdout.trim()
+}
+
+async function hasUncommittedWork(cwd, env) {
+  const args = ['status', '--porcelain']
+  return requireGitSuccess(args, await git(args, { cwd, env })).stdout !== ''
+}
+
 async function isUnbornRepository(cwd, env) {
   const headArgs = ['rev-parse', '--verify', '--quiet', 'HEAD']
   const head = await git(headArgs, { cwd, env })
@@ -88,7 +102,7 @@ async function isUnbornRepository(cwd, env) {
   if (head.code === 0) return false
   if (head.code !== 1) throw gitFailure(headArgs, head)
 
-  const statusArgs = ['status', '--short', '--untracked-files=no']
+  const statusArgs = ['status', '--porcelain', '--untracked-files=no']
   const status = await git(statusArgs, { cwd, env })
   requireGitSuccess(statusArgs, status)
   return true
@@ -102,7 +116,7 @@ export async function resolveScope({ cwd = process.cwd(), scope = 'auto', base =
 
   const resolvedBase = base ?? await defaultBase(cwd, env)
   if (resolvedBase === null) {
-    if (scope === 'auto' && await isUnbornRepository(cwd, env)) {
+    if (scope === 'auto' && (await isUnbornRepository(cwd, env) || await hasUncommittedWork(cwd, env))) {
       return { scope: 'working-tree', base: null }
     }
     throw noBaseCandidate()
@@ -164,7 +178,7 @@ function parseStatusOutput(args, text) {
 }
 
 async function untrackedPaths(cwd, env) {
-  const args = ['status', '--short', '--untracked-files=all', '-z']
+  const args = ['status', '--porcelain', '--untracked-files=all', '-z']
   const result = requireGitSuccess(args, await git(args, { cwd, env }))
 
   return parseStatusOutput(args, result.stdout)
@@ -200,7 +214,7 @@ export async function sizeChange({ cwd = process.cwd(), scope = 'working-tree', 
     if (resolvedBase === 'HEAD' && await isUnbornRepository(cwd, env)) {
       stats = { files: 0, insertions: 0, deletions: 0 }
     } else {
-      const args = ['diff', '--shortstat', `${resolvedBase}...HEAD`]
+      const args = ['diff', '--shortstat', await mergeBase(cwd, resolvedBase, env)]
       const result = requireGitSuccess(args, await git(args, { cwd, env }))
       stats = parseShortstatOutput(args, result.stdout)
     }
@@ -228,7 +242,7 @@ async function trackedDiff(cwd, scope, base, env) {
     const resolvedBase = base ?? await defaultBase(cwd, env)
     if (resolvedBase === null) throw noBaseCandidate()
     if (resolvedBase === 'HEAD' && await isUnbornRepository(cwd, env)) return ''
-    const args = ['diff', `${resolvedBase}...HEAD`]
+    const args = [...DIFF_ARGS, await mergeBase(cwd, resolvedBase, env)]
     const result = requireGitSuccess(args, await git(args, { cwd, env, timeoutMs: DIFF_TIMEOUT_MS }))
     return result.stdout
   }
@@ -236,7 +250,7 @@ async function trackedDiff(cwd, scope, base, env) {
     throw new Error(`scope must be working-tree or branch, got: ${scope}`)
   }
 
-  const args = ['diff', 'HEAD']
+  const args = [...DIFF_ARGS, 'HEAD']
   const result = await git(args, { cwd, env, timeoutMs: DIFF_TIMEOUT_MS })
   if (result.code === 0 && !result.timedOut) return result.stdout
   if (result.timedOut) throw gitFailure(args, result)
@@ -245,8 +259,8 @@ async function trackedDiff(cwd, scope, base, env) {
 
   // An unborn HEAD has no revision to compare against. Preserve both staged
   // and unstaged tracked output in that exceptional state.
-  const stagedArgs = ['diff', '--cached']
-  const unstagedArgs = ['diff']
+  const stagedArgs = [...DIFF_ARGS, '--cached']
+  const unstagedArgs = DIFF_ARGS
   const staged = requireGitSuccess(stagedArgs, await git(stagedArgs, { cwd, env, timeoutMs: DIFF_TIMEOUT_MS }))
   const unstaged = requireGitSuccess(unstagedArgs, await git(unstagedArgs, { cwd, env, timeoutMs: DIFF_TIMEOUT_MS }))
   return `${staged.stdout}${unstaged.stdout}`
@@ -255,7 +269,12 @@ async function trackedDiff(cwd, scope, base, env) {
 async function untrackedSection(cwd, path) {
   let file
   try {
-    file = await stat(join(cwd, path))
+    file = await lstat(join(cwd, path))
+    // Like git, show where a link points. Following it could send a file from
+    // outside the repository to the model.
+    if (file.isSymbolicLink()) {
+      return { text: `(symlink to ${await readlink(join(cwd, path))})\n`, truncated: false }
+    }
   } catch (error) {
     if (error.code === 'ENOENT') return { text: '(unreadable: ENOENT)\n', truncated: true }
     throw error

@@ -12,8 +12,8 @@ anything.
 Arguments: $ARGUMENTS
 
 This differs from `review` by prompt and focus text only: it uses the same
-pipeline and produces the same output shape. Any free-form focus text is passed
-after `--` so it is treated as focus text rather than another flag.
+pipeline and produces the same output shape. Any free-form focus text goes in
+on stdin so the shell never interprets it.
 
 **1. Size the change first.**
 
@@ -22,6 +22,8 @@ Run: `node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" review-size --json
 The JSON tells you `scope`, `empty`, `tiny`, `files`, and `untracked`. Untracked
 files and directories are reviewable work. Conclude there is nothing to review
 only when `empty` is `true`; when in doubt, run the adversarial review.
+Untracked files are sent to the model provider in full, so if `untracked` lists
+what looks like a secrets file, such as `.env`, ask before going on.
 
 If `review-size` cannot produce its JSON, stop and surface the companion's
 failure. Exit code `1` is a reported gap, `2` is an invalid invocation, and `3`
@@ -39,8 +41,18 @@ Ask once with `AskUserQuestion`, with the recommended option first and labelled
 **3. Run it.**
 
 Run: `node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" adversarial-review --wait` (or `--background`),
-passing through any `--base`, `--scope`, `--model`, and `--variant` the user gave,
-then pass any free-form focus text after `--`.
+passing through any `--base`, `--scope`, `--model`, and `--variant` the user gave.
+If there is focus text, add `--stdin` and pass it unchanged in a quoted heredoc,
+with a delimiter that does not appear in the text:
+
+```
+node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" adversarial-review --wait --stdin <<'OPENCODE_TEXT_END'
+<focus text>
+OPENCODE_TEXT_END
+```
+
+With `--wait`, set the Bash timeout to 600000 ms, its maximum. If the command
+outlives that, do not start it again: say so, and check it with `status`.
 
 **4. Return the output verbatim.**
 

@@ -22,15 +22,21 @@ going", "dig deeper", "also"), and *fresh* first when it reads as a new task.
 
 **2. Dispatch to the subagent.**
 
-Use the `Agent` tool with `subagent_type: "opencode-rescue"`. Give it exactly one
-instruction: run
+Use the `Agent` tool with `subagent_type: "opencode:opencode-rescue"`. Give it
+exactly one instruction: run
 
-`node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" task --wait [--resume|--fresh] [--model <m>] [--variant <v>] -- <task text>`
+```
+node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" task --wait [--resume|--fresh] [--model <m>] [--variant <v>] --stdin <<'OPENCODE_TEXT_END'
+<task text>
+OPENCODE_TEXT_END
+```
 
-and return stdout unchanged. Use `--background` instead of `--wait` only if the
-user asked for it. Default is foreground. Include `--resume` or `--fresh` only
-when the user selected that behavior, and leave model and variant unset unless
-the user explicitly asked for them.
+with a Bash timeout of 600000 ms, and return stdout unchanged. Pass the task text
+unchanged, and pick another delimiter if that one appears in it. Default is
+foreground; use `--background` instead of `--wait` if the user asked for it, or
+if the task is likely to run past ten minutes, and say that you did. Include
+`--resume` or `--fresh` only when the user selected that behavior, and leave model
+and variant unset unless the user explicitly asked for them.
 
 **3. Return the output verbatim.**
 
@@ -39,3 +45,7 @@ or continue the work yourself. The companion's stdout is returned verbatim. If
 the task exits with code `1`, treat it as a reported gap; code `2` is an invalid
 invocation and code `3` is an unexpected crash. On a non-zero result, preserve
 the subagent's stderr unchanged.
+
+If the task outlives the Bash timeout, do not start it again: opencode may already
+have edited files, or still be editing. Say so, and check `/opencode:status` and
+`git status` before offering a `--background` run.

@@ -1,7 +1,8 @@
 # Captured opencode streams
 
-These are verbatim event-stream captures from opencode 1.18.13, produced by
-model `openrouter/openai/gpt-oss-20b:free` on 2026-08-04. The task capture is a
-successful task stream; the review capture is the captured review-agent error
-stream. They are repository test data and must never be hand-edited. Replace a
-capture only with a new verbatim capture and update this note.
+`opencode-2.6.7-task-stream.jsonl` holds every `/api/event` record for one session,
+verbatim, from a real opencode 2.6.7 server on 2026-12-27. The model behind it was
+the scripted one in `dev/tests/isolated/`: it read a file, then answered "ready".
+
+Never hand-edit a capture. Replace it only with a new verbatim one, and update this
+note.

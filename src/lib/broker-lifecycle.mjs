@@ -33,7 +33,7 @@ const BROKER_PROCESS_LOOKUP_TIMEOUT_MS = 1_000
 const BROKER_START_TIME_TOLERANCE_MS = 2_000
 const MIN_PLAUSIBLE_PID = 2
 const MAX_PLAUSIBLE_PID = 4_194_304
-const BROKER_IDENTITY_FAILURE_DETAIL = 'broker process identity could not be proven; records remain for repair. Stop the process with the recorded PID, then run /opencode:repair again.'
+const BROKER_IDENTITY_FAILURE_DETAIL = 'broker process identity could not be proven; records remain for repair. Stop the process with the recorded PID, then run /opencode:setup --repair again.'
 
 function clientFor(rec) {
   return new OpencodeClient(baseUrlFor(rec), { password: rec.password })
@@ -338,7 +338,7 @@ async function ensureBrokerLocked(env, timeoutMs) {
       }
       await sleep(200)
     }
-    throw new Error(`opencode server started on port ${rec.port} but never answered GET /doc`)
+    throw new Error(`opencode server started on port ${rec.port} but never answered GET /api/info`)
   } catch (error) {
     // This order is deliberate: the detached server must be terminated before
     // its endpoint/ownership state is removed, or startup failures leak a

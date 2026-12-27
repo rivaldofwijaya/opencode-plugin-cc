@@ -5,8 +5,9 @@ allowed-tools: Bash
 
 This command is a one-way export of this conversation into a new opencode
 session. It performs no redaction of conversation content: sensitive transcript
-text may be sent to opencode. Work done in opencode does not come back to this
-session.
+text may be sent to opencode. It starts no model: opencode reads the handoff when
+the user sends their first message there. Work done in opencode does not come back
+to this session.
 
 Run:
 

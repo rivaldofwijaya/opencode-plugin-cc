@@ -63,18 +63,18 @@ async function stopFixture(fixture) {
 }
 
 test('parseSseChunk splits complete frames and keeps the remainder', () => {
-  const result = parseSseChunk('data: {"payload":{"type":"a"}}\n\ndata: {"payload":{"typ')
-  assert.deepEqual(result.events, [{ payload: { type: 'a' } }])
-  assert.equal(result.rest, 'data: {"payload":{"typ')
+  const result = parseSseChunk('data: {"type":"a"}\n\ndata: {"typ')
+  assert.deepEqual(result.events, [{ type: 'a' }])
+  assert.equal(result.rest, 'data: {"typ')
 })
 
 test('parseSseChunk ignores comments, empty frames, and malformed JSON', () => {
-  const result = parseSseChunk(': keepalive\n\ndata: not-json\n\ndata: {"payload":{"type":"b"}}\n\n')
-  assert.deepEqual(result.events, [{ payload: { type: 'b' } }])
+  const result = parseSseChunk(': keepalive\n\ndata: not-json\n\ndata: {"type":"b"}\n\n')
+  assert.deepEqual(result.events, [{ type: 'b' }])
 })
 
 function sseFrame(payload) {
-  return `data: ${JSON.stringify({ payload })}\n\n`
+  return `data: ${JSON.stringify(payload)}\n\n`
 }
 
 function parseSseChunks(chunks) {
@@ -125,12 +125,11 @@ test('parseSseChunk returns identical events for arbitrary chunk boundaries', ()
 
 test('events preserves UTF-8 characters split across reads', async () => {
   const payload = {
-    type: 'message.part.delta',
-    properties: {
+    type: 'session.text.delta',
+    data: {
       sessionID: 'ses_test',
-      messageID: 'msg_test',
-      partID: 'prt_test',
-      field: 'text',
+      assistantMessageID: 'msg_test',
+      ordinal: 0,
       delta: 'before 🧪 after 中文',
     },
   }
@@ -169,6 +168,61 @@ test('health is false for a dead endpoint', async () => {
   assert.equal(await client.health({ timeoutMs: 500 }), false)
 })
 
+test('health is false when an unknown path answers with a web page', async () => {
+  const client = new OpencodeClient('http://fixture.test', {
+    fetchImpl: async () => new Response('<!doctype html>', { status: 200 }),
+  })
+  assert.equal(await client.health(), false)
+})
+
+// A small in-memory opencode with a session tree, for the calls that walk it.
+function treeClient({ children, active, wakes = {}, pages = {} }) {
+  const running = new Set(active)
+  const interrupted = []
+  const client = new OpencodeClient('http://fixture.test', {
+    fetchImpl: async (url, { method }) => {
+      const { pathname, searchParams } = new URL(url)
+      const id = pathname.split('/')[3]
+      let body = { data: [] }
+      if (pathname === '/api/session/active') body = { data: Object.fromEntries([...running].map((key) => [key, {}])) }
+      else if (pathname === '/api/session') body = { data: (children[searchParams.get('parentID')] ?? []).map((child) => ({ id: child })) }
+      else if (method === 'POST' && pathname.endsWith('/interrupt')) {
+        interrupted.push(id)
+        running.delete(id)
+        // A subagent that stops wakes its parent, once.
+        if (wakes[id]) running.add(wakes[id])
+        delete wakes[id]
+      } else if (pathname.endsWith('/message')) body = pages[searchParams.get('cursor') ?? 'first']
+      return new Response(JSON.stringify(body), { status: 200 })
+    },
+  })
+  return { client, running, interrupted }
+}
+
+test('abort stops subagents too, including a parent they wake', async () => {
+  const { client, running, interrupted } = treeClient({
+    children: { root: ['child'], child: ['grandchild'] },
+    active: ['child', 'grandchild', 'unrelated'],
+    wakes: { child: 'root' },
+  })
+  await client.abort('root')
+  assert.deepEqual(interrupted, ['grandchild', 'child', 'root'])
+  assert.deepEqual([...running], ['unrelated'])
+})
+
+test('assistantTextAfter pages back to the prompt and keeps the order', async () => {
+  const say = (id, text) => ({ id, type: 'assistant', content: [{ type: 'reasoning', text: 'hidden' }, { type: 'text', text }] })
+  const { client } = treeClient({
+    children: {},
+    active: [],
+    pages: {
+      first: { data: [say('m4', 'third'), say('m3', 'second')], cursor: { next: 'older' } },
+      older: { data: [say('m2', 'first'), { id: 'prompt', type: 'user' }, say('m0', 'before the prompt')], cursor: {} },
+    },
+  })
+  assert.equal(await client.assistantTextAfter('root', 'prompt'), 'first\n\nsecond\n\nthird')
+})
+
 test('events resolves without fetching when already aborted', async () => {
   let called = false
   const client = new OpencodeClient('http://127.0.0.1:1', {
@@ -195,7 +249,7 @@ test('auth uses Basic credentials without exposing them in HttpError diagnostics
       return new Response('{}', { status: 200 })
     },
   })
-  await client.doc()
+  await client.info()
   const encoded = Buffer.from(`${username}:${password}`).toString('base64')
   assert.equal(request.headers.authorization, `Basic ${encoded}`)
 
@@ -204,7 +258,7 @@ test('auth uses Basic credentials without exposing them in HttpError diagnostics
     password,
     fetchImpl: async () => new Response(`failure ${password} ${encoded}`, { status: 401 }),
   })
-  await assert.rejects(() => failing.doc(), (error) => (
+  await assert.rejects(() => failing.info(), (error) => (
     error instanceof HttpError
       && !error.message.includes(password)
       && !error.message.includes(encoded)
@@ -228,9 +282,9 @@ describe('live fixture server', { skip: !loopbackAvailable }, () => {
     }
   })
 
-  test('doc and health succeed against a live fixture server', async () => {
+  test('info and health succeed against a live fixture server', async () => {
     const client = new OpencodeClient(baseUrl)
-    assert.ok((await client.doc()).paths)
+    assert.ok(Number.isInteger((await client.info()).pid))
     assert.equal(await client.health(), true)
   })
 
@@ -240,7 +294,7 @@ describe('live fixture server', { skip: !loopbackAvailable }, () => {
     assert.match(session.id, /^ses_/)
   })
 
-  test('promptAsync drives events to session.idle', async () => {
+  test('prompt drives events to the end of the execution', async () => {
     const client = new OpencodeClient(baseUrl)
     const session = await client.createSession({ title: 'test' })
     const seen = []
@@ -252,14 +306,14 @@ describe('live fixture server', { skip: !loopbackAvailable }, () => {
       onEvent: (payload) => {
         seen.push(payload.type)
         if (payload.type === 'server.connected') connected()
-        if (payload.type === 'session.idle') controller.abort()
+        if (payload.type === 'session.execution.succeeded') controller.abort()
       },
     })
     await connectedPromise
-    await client.promptAsync(session.id, { parts: [{ type: 'text', text: 'review this' }] })
+    await client.prompt(session.id, { text: 'review this' })
     await streaming
-    assert.ok(seen.includes('message.part.updated'))
-    assert.ok(seen.includes('session.idle'))
+    assert.ok(seen.includes('session.text.ended'))
+    assert.ok(seen.includes('session.execution.succeeded'))
   })
 
   test('events resolves and cancels the stream when aborted mid-stream', async () => {
@@ -297,14 +351,14 @@ describe('live fixture server', { skip: !loopbackAvailable }, () => {
         onEvent: (payload) => {
           seen.push(payload)
           if (payload.type === 'server.connected') connected()
-          if (payload.type === 'session.idle') controller.abort()
+          if (payload.type === 'session.execution.succeeded') controller.abort()
         },
       })
       await connectedPromise
-      await client.promptAsync(session.id, { parts: [{ type: 'text', text: 'review this' }] })
+      await client.prompt(session.id, { text: 'review this' })
       await streaming
-      assert.equal(seen.filter((payload) => payload.type === 'message.part.delta').length, 5)
-      assert.equal(seen.at(-1).type, 'session.idle')
+      assert.equal(seen.filter((payload) => payload.type === 'session.text.delta').length, 3)
+      assert.equal(seen.at(-1).type, 'session.execution.succeeded')
     } finally {
       await stopFixture(fixture)
     }
@@ -325,7 +379,7 @@ describe('live fixture server', { skip: !loopbackAvailable }, () => {
         },
       })
       await connectedPromise
-      await client.promptAsync(session.id, { parts: [{ type: 'text', text: 'review this' }] })
+      await client.prompt(session.id, { text: 'review this' })
       await assert.rejects(streaming)
     } finally {
       await stopFixture(fixture)

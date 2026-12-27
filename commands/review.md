@@ -16,6 +16,8 @@ Run: `node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" review-size --json
 The JSON tells you `scope`, `empty`, `tiny`, `files`, and `untracked`. Untracked
 files and directories are reviewable work. Conclude there is nothing to review
 only when `empty` is `true`; when in doubt, run the review.
+Untracked files are sent to the model provider in full, so if `untracked` lists
+what looks like a secrets file, such as `.env`, ask before going on.
 
 If `review-size` cannot produce its JSON, stop and surface the companion's
 failure. Exit code `1` is a reported gap, `2` is an invalid invocation, and `3`
@@ -34,6 +36,9 @@ Ask once with `AskUserQuestion`, with the recommended option first and labelled
 
 Run: `node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" review --wait` (or `--background`),
 passing through any `--base`, `--scope`, `--model`, and `--variant` the user gave.
+
+With `--wait`, set the Bash timeout to 600000 ms, its maximum. If the command
+outlives that, do not start it again: say so, and check it with `status`.
 
 **4. Return the output verbatim.**
 

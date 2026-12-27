@@ -26,14 +26,20 @@ export function configCandidates({ env = process.env, cwd = process.cwd() } = {}
   }
 }
 
+// opencode accepts "provider/model#variant" or the same as an object.
+function modelName(value) {
+  if (typeof value === 'string') return value
+  if (!value?.providerID || !value.model) return ''
+  return `${value.providerID}/${value.model}${value.variant ? `#${value.variant}` : ''}`
+}
+
 export async function resolveDefaultModel({ env = process.env, cwd = process.cwd() } = {}) {
   const candidates = configCandidates({ env, cwd })
   for (const source of ['project', 'global']) {
     for (const path of candidates[source]) {
       const config = await readJsonc(path).catch(() => null)
-      if (config && typeof config.model === 'string' && config.model) {
-        return { model: config.model, source, path }
-      }
+      const model = modelName(config?.model)
+      if (model) return { model, source, path }
     }
   }
   return null

@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { randomBytes } from 'node:crypto'
+import { realpathSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { parseArgs } from './lib/args.mjs'
 import { runDoctor, requireReady, CompanionError } from './lib/doctor.mjs'
 import { renderDoctor } from './lib/render.mjs'
-import { setKey } from './lib/credentials.mjs'
 import { setModel } from './lib/config.mjs'
 import { readGate, writeGate } from './lib/gate.mjs'
 import { resolveBinary } from './lib/opencode.mjs'
@@ -32,9 +33,9 @@ import {
   finishReviewResult,
   neutralizePromptDelimiters,
   REVIEW_AGENT,
-  REVIEW_TOOLS,
+  REVIEW_PERMISSIONS,
 } from './lib/review-job.mjs'
-import { startJob, runForeground, cancelJob, cancelAll } from './lib/job-control.mjs'
+import { startJob, cancelJob, cancelAll } from './lib/job-control.mjs'
 import { resolveScope, sizeChange, repoRoot } from './lib/git.mjs'
 import { formatJobStart, renderJobList, renderJobResult } from './lib/render.mjs'
 
@@ -68,7 +69,7 @@ const SESSION_SCOPED_VERBS = new Set([
 ])
 
 // These later handlers intentionally bypass the doctor preflight while they
-// repair or inspect setup state: setup, set-key, set-model, gate, repair,
+// repair or inspect setup state: setup, set-model, gate, repair,
 // review-size, task-resume-candidate, status, result, and cancel.
 // Other handlers must call requireReady before doing work that needs readiness.
 const handlers = {
@@ -78,39 +79,6 @@ const handlers = {
     // unexpected crashes still use the main error path and stderr.
     const stdout = flags.json ? JSON.stringify(report, null, 2) : renderDoctor(report)
     return { stdout, exitCode: report.ok ? EXIT_CODES.SUCCESS : EXIT_CODES.GAP }
-  },
-
-  'set-key': async ({ flags, env, cwd, runDoctorFn, renderDoctorFn }) => {
-    if (flags.provider === undefined || flags.provider === true) {
-      throw new CompanionError('set-key requires --provider <name>', EXIT_CODES.INVALID_INVOCATION)
-    }
-    if (flags.key === undefined || flags.key === true) {
-      throw new CompanionError('set-key requires --key <API_KEY>', EXIT_CODES.INVALID_INVOCATION)
-    }
-    if (typeof flags.provider === 'string' && !flags.provider.trim()) {
-      throw new CompanionError('set-key requires a non-empty --provider', EXIT_CODES.INVALID_INVOCATION)
-    }
-    if (typeof flags.key === 'string' && !flags.key.trim()) {
-      throw new CompanionError('set-key requires a non-empty --key', EXIT_CODES.INVALID_INVOCATION)
-    }
-    let res
-    try {
-      res = await setKey({ provider: flags.provider, key: String(flags.key), env })
-    } catch (error) {
-      throw new CompanionError(error.message, EXIT_CODES.GAP)
-    }
-    const lines = [`Stored a key for ${res.provider} (${res.redacted}) in ${res.path}.`]
-    if (res.backup) lines.push(`Backed up the previous file to ${res.backup}.`)
-    const postWrite = await appendPostWriteDoctor(lines, {
-      env,
-      cwd,
-      runDoctorFn,
-      renderDoctorFn,
-    })
-    return {
-      stdout: lines.join('\n'),
-      exitCode: postWrite.failed ? EXIT_CODES.GAP : EXIT_CODES.SUCCESS,
-    }
   },
 
   'set-model': async ({ flags, env, cwd, runDoctorFn, renderDoctorFn }) => {
@@ -158,7 +126,7 @@ const handlers = {
 
     let r
     try {
-      r = await runFn(bin.path, ['models'], { env, timeoutMs: 60000 })
+      r = await runFn(bin.path, ['models', '--standalone'], { env, timeoutMs: 60000 })
     } catch (error) {
       if (!isBinaryFailure(error)) throw error
       throw new CompanionError(`opencode binary ${bin.path} could not be started: ${errorDetail(error)}`, EXIT_CODES.GAP)
@@ -203,7 +171,7 @@ const handlers = {
     const jobs = await pruneStale(env)
     const lines = [
       broker.protected
-        ? 'Could not prove broker process identity; stop the process with the recorded PID, then run /opencode:repair again.'
+        ? 'Could not prove broker process identity; stop the process with the recorded PID, then run /opencode:setup --repair again.'
         : (broker.cleared ? 'Cleared a stale broker portfile.' : 'The broker record was already clean.'),
       jobs.stale.length ? `Marked ${jobs.stale.length} orphaned job record(s) stale: ${jobs.stale.join(', ')}` : 'No orphaned job records.',
       jobs.removed.length ? `Removed ${jobs.removed.length} expired job record(s).` : 'No expired job records.',
@@ -248,7 +216,7 @@ const handlers = {
       throw new CompanionError('invalid invocation: task --session cannot be combined with --resume or --fresh', EXIT_CODES.INVALID_INVOCATION)
     }
 
-    const text = positional.join(' ').trim()
+    const text = await freeText({ verb: 'task', flags, positional })
     if (!text) {
       throw new CompanionError(
         'task requires task text, e.g. opencode-companion.mjs task -- fix the flaky test',
@@ -301,16 +269,7 @@ const handlers = {
       env,
     }
 
-    let started
-    try {
-      started = await startJob({ ...jobOpts, background: Boolean(flags.background) })
-    } catch (error) {
-      if (isBrokerFailure(error)) {
-        throw new CompanionError(`opencode broker unavailable: ${errorDetail(error)}`, EXIT_CODES.GAP)
-      }
-      throw error
-    }
-
+    const started = await launchJob(jobOpts, Boolean(flags.background))
     if (flags.background) {
       return {
         stdout: `Started task as ${started.jobId}. Check it with /opencode:status, read it with /opencode:result ${started.jobId}.`,
@@ -318,7 +277,7 @@ const handlers = {
       }
     }
 
-    const settled = await started.done
+    const settled = await settleForeground(started, env)
     const output = (await readResult(started.jobId, env)) ?? ''
     if (settled.state !== 'done') {
       throw new CompanionError(
@@ -413,11 +372,14 @@ const handlers = {
       await addRefFn(sessionId, env, holderToken)
       held = true
       const broker = await ensureBrokerFn({ env })
-      session = await broker.client.createSession({ title: 'Transferred from Claude Code' })
-      if (!session?.id) throw new Error('opencode returned no session id')
-      await broker.client.promptAsync(session.id, {
-        parts: [{ type: 'text', text: buildTransferPrompt(handoff) }],
+      session = await broker.client.createSession({
+        title: 'Transferred from Claude Code',
+        location: { directory: cwd },
       })
+      if (!session?.id) throw new Error('opencode returned no session id')
+      // Queue the handoff without starting the agent: it is background, and
+      // nobody is watching this session yet.
+      await broker.client.prompt(session.id, { text: buildTransferPrompt(handoff), resume: false })
       await rememberOpencodeSessionFn(sessionId, session.id, env)
     } catch (error) {
       throw new CompanionError(`could not seed the opencode session: ${errorDetail(error)}`, EXIT_CODES.GAP)
@@ -447,6 +409,7 @@ const handlers = {
     lines.push('')
     lines.push('Resume it natively with:')
     lines.push(`  opencode --session ${session.id}`)
+    lines.push('opencode reads the handoff together with your first message there.')
     lines.push('')
     lines.push('This is a one-way export. Work done in opencode does not flow back to this Claude Code session.')
     lines.push('Security: no secret redaction or content filtering was applied; sensitive transcript text may have been sent to opencode.')
@@ -553,6 +516,7 @@ async function reviewVerb({ flags, positional, env, cwd, ccSessionId }, { advers
     throw new CompanionError('invalid invocation: review --scope must be auto, working-tree, or branch', EXIT_CODES.INVALID_INVOCATION)
   }
 
+  const focus = await freeText({ verb: 'adversarial-review', flags, positional })
   const report = await runDoctor({ env, cwd, checkServer: false })
   requireReady(report)
 
@@ -563,7 +527,7 @@ async function reviewVerb({ flags, positional, env, cwd, ccSessionId }, { advers
       scope: flags.scope || 'auto',
       base: flags.base,
       adversarial,
-      focus: positional.join(' '),
+      focus,
     })
   } catch (error) {
     throw reviewGap(error)
@@ -575,7 +539,7 @@ async function reviewVerb({ flags, positional, env, cwd, ccSessionId }, { advers
     verb,
     prompt: prep.prompt,
     agent: REVIEW_AGENT,
-    tools: REVIEW_TOOLS,
+    permissions: REVIEW_PERMISSIONS,
     model: flags.model && flags.model !== true ? String(flags.model) : undefined,
     variant: flags.variant && flags.variant !== true ? String(flags.variant) : undefined,
     cwd: prep.root,
@@ -583,15 +547,15 @@ async function reviewVerb({ flags, positional, env, cwd, ccSessionId }, { advers
     env,
   }
 
+  const started = await launchJob(jobOpts, Boolean(flags.background))
   if (flags.background) {
-    const { jobId } = await startJob({ ...jobOpts, background: true })
     return {
-      stdout: `Started ${verb} as ${jobId}. Check it with /opencode:status, read it with /opencode:result ${jobId}.`,
+      stdout: `Started ${verb} as ${started.jobId}. Check it with /opencode:status, read it with /opencode:result ${started.jobId}.`,
       exitCode: EXIT_CODES.SUCCESS,
     }
   }
 
-  const settled = await runForeground(jobOpts)
+  const settled = await settleForeground(started, env)
   const finished = await finishReviewResult({
     jobId: settled.id,
     env,
@@ -609,6 +573,47 @@ async function reviewVerb({ flags, positional, env, cwd, ccSessionId }, { advers
   return { stdout: rendered, exitCode: reviewExitCode({ state: settled.state, reviewOk: finished.ok }) }
 }
 
+async function launchJob(jobOpts, background) {
+  try {
+    return await startJob({ ...jobOpts, background })
+  } catch (error) {
+    if (isBrokerFailure(error)) {
+      throw new CompanionError(`opencode broker unavailable: ${errorDetail(error)}`, EXIT_CODES.GAP)
+    }
+    throw error
+  }
+}
+
+// Claude Code signals the companion when a command times out or is interrupted.
+// Dying silently would leave the opencode session running, with write access in
+// a task's case, and no process left that is allowed to abort it.
+async function settleForeground(started, env) {
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
+  const stop = () => { void cancelJob(started.jobId, env).catch(() => {}) }
+  for (const signal of signals) process.once(signal, stop)
+  try {
+    return await started.done
+  } finally {
+    for (const signal of signals) process.removeListener(signal, stop)
+  }
+}
+
+// --stdin carries free text through a quoted heredoc, so quotes, backticks and
+// $() in it never reach the shell.
+async function freeText({ verb, flags, positional }) {
+  if (!flags.stdin) return positional.join(' ').trim()
+  if (positional.length) {
+    throw new CompanionError(`invalid invocation: ${verb} --stdin cannot be combined with text arguments`, EXIT_CODES.INVALID_INVOCATION)
+  }
+  if (process.stdin.isTTY) {
+    throw new CompanionError(`invalid invocation: ${verb} --stdin needs piped input`, EXIT_CODES.INVALID_INVOCATION)
+  }
+  process.stdin.setEncoding('utf8')
+  let text = ''
+  for await (const chunk of process.stdin) text += chunk
+  return text.trim()
+}
+
 export const VERBS = Object.keys(handlers)
 
 // Every dispatched verb owns an explicit flag and positional-argument
@@ -620,14 +625,6 @@ export const COMMAND_SPECS = Object.freeze({
       help: { type: 'boolean' },
       json: { type: 'boolean' },
       server: { type: 'boolean', negatable: true },
-    },
-    maxPositionals: 0,
-  },
-  'set-key': {
-    flags: {
-      help: { type: 'boolean' },
-      provider: { type: 'value' },
-      key: { type: 'value' },
     },
     maxPositionals: 0,
   },
@@ -691,6 +688,7 @@ export const COMMAND_SPECS = Object.freeze({
       scope: { type: 'value' },
       model: { type: 'value' },
       variant: { type: 'value' },
+      stdin: { type: 'boolean' },
     },
     maxPositionals: Infinity,
   },
@@ -711,6 +709,7 @@ export const COMMAND_SPECS = Object.freeze({
       session: { type: 'value' },
       model: { type: 'value' },
       variant: { type: 'value' },
+      stdin: { type: 'boolean' },
     },
     maxPositionals: Infinity,
   },
@@ -933,7 +932,7 @@ export function reviewExitCode({ state, reviewOk }) {
 const BINARY_FAILURE_CODES = new Set(['EACCES', 'EISDIR', 'ENOENT', 'ENOTDIR', 'EPERM'])
 
 function isBinaryFailure(error) {
-  return BINARY_FAILURE_CODES.has(error?.code) || errorDetail(error) === 'opencode binary not found'
+  return BINARY_FAILURE_CODES.has(error?.code) || errorDetail(error).startsWith('opencode binary not found')
 }
 
 async function appendPostWriteDoctor(lines, {
@@ -1107,7 +1106,9 @@ async function main(argv, env = process.env, cwd = process.cwd()) {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Compare real paths: an install path with a space or a symlink never equals
+// the module URL, and the companion would exit 0 having done nothing.
+if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
   process.exitCode = await main(process.argv.slice(2))
 }
 

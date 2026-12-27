@@ -28,6 +28,7 @@ import {
 } from '../../../src/lib/broker-endpoint.mjs'
 import { jobDir, readJson } from '../../../src/lib/state.mjs'
 import { spawnTracked } from '../helpers/process-cleanup.mjs'
+import { failure, script } from '../helpers/events.mjs'
 
 const fixture = fileURLToPath(new URL('../fixture-bin/opencode', import.meta.url))
 const repoCwd = fileURLToPath(new URL('../../..', import.meta.url))
@@ -89,10 +90,7 @@ test('a foreground job runs to done and captures text, events, and counters', as
 test('a foreground failure releases its broker reference', async (t) => {
   const env = await sandbox()
   const scriptPath = join(env.XDG_STATE_HOME, 'failure-events.jsonl')
-  await writeFile(scriptPath, `${JSON.stringify({
-    type: 'session.error',
-    properties: { error: { name: 'UnknownError', data: { message: 'fixture failure detail' } } },
-  })}\n`)
+  await writeFile(scriptPath, script(failure('fixture failure detail')))
   const startingRefs = await readJson(refsPath(env), {})
   let job
   try {
@@ -428,7 +426,8 @@ test('an SSE disconnect mid-job reconnects and reaches a terminal state', async 
     job = await runForeground({
       ccSessionId: 'cc-1', verb: 'review', prompt: 'p', cwd: repoCwd, env,
     })
-    assert.ok(['done', 'failed'].includes(job.state))
+    assert.equal(job.state, 'done', job.error)
+    assert.match(await readResult(job.id, env), /Null deref/, 'the answer must be recovered')
     assert.ok((await readEvents(job.id, env)).length > 0, 'partial events must survive the disconnect')
   } catch (error) {
     if (bindFailure(error)) {
