@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { chmod, mkdtemp, realpath, writeFile, mkdir } from 'node:fs/promises'
+import { chmod, mkdtemp, realpath, symlink, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { run } from '../../../src/lib/process.mjs'
@@ -135,7 +135,7 @@ test('sizeChange reports a git status failure instead of an empty result', async
   const env = await envWithFailingGit('status')
   await assert.rejects(
     () => sizeChange({ cwd: r.dir, scope: 'working-tree', base: null, env }),
-    /git status --short --untracked-files=all -z exited with code 42: forced status failure/,
+    /git status --porcelain --untracked-files=all -z exited with code 42: forced status failure/,
   )
 })
 
@@ -312,6 +312,55 @@ test('collectDiff reports a branch diff failure instead of returning empty', asy
   const r = await repo()
   await assert.rejects(
     () => collectDiff({ cwd: r.dir, scope: 'branch', base: 'missing-base' }),
-    /git diff missing-base\.\.\.HEAD exited with code \d+: .*unknown revision|invalid revision/,
+    /git merge-base missing-base HEAD exited with code \d+: .*Not a valid object name/,
   )
+})
+
+test('a branch review covers uncommitted tracked edits as well as commits', async () => {
+  const r = await repo()
+  await r.git('checkout', '-b', 'feature')
+  await writeFile(join(r.dir, 'b.txt'), 'committed line\n')
+  await r.git('add', '.')
+  await r.git('commit', '-m', 'feature')
+  await writeFile(join(r.dir, 'a.txt'), 'one\nunstaged line\n')
+  await writeFile(join(r.dir, 'c.txt'), 'staged line\n')
+  await r.git('add', 'c.txt')
+
+  const resolved = await resolveScope({ cwd: r.dir, scope: 'auto' })
+  assert.deepEqual(resolved, { scope: 'branch', base: 'main' })
+  assert.equal((await sizeChange({ cwd: r.dir, ...resolved })).files, 3)
+  const d = await collectDiff({ cwd: r.dir, ...resolved })
+  for (const line of ['committed line', 'unstaged line', 'staged line']) {
+    assert.match(d.text, new RegExp(`\\+${line}`))
+  }
+})
+
+test('auto scope reviews a dirty tree that has no base candidate', async () => {
+  const r = await repo({ branch: 'trunk' })
+  await writeFile(join(r.dir, 'a.txt'), 'one\ntwo\n')
+  assert.deepEqual(await resolveScope({ cwd: r.dir, scope: 'auto' }), { scope: 'working-tree', base: null })
+  await assert.rejects(
+    () => resolveScope({ cwd: r.dir, scope: 'branch' }),
+    /no base candidate exists; pass --base/,
+  )
+})
+
+test('an untracked symlink is described, never followed', async () => {
+  const r = await repo()
+  const outside = join(await mkdtemp(join(tmpdir(), 'ocoutside-')), 'secret.txt')
+  await writeFile(outside, 'TOP SECRET\n')
+  await symlink(outside, join(r.dir, 'notes.txt'))
+  const d = await collectDiff({ cwd: r.dir, scope: 'working-tree' })
+  assert.doesNotMatch(d.text, /TOP SECRET/)
+  assert.ok(d.text.includes(`(symlink to ${outside})`))
+})
+
+test('user diff settings do not change the patch sent to the model', async () => {
+  const r = await repo()
+  await r.git('config', 'diff.external', 'echo external-diff')
+  await r.git('config', 'color.ui', 'always')
+  await writeFile(join(r.dir, 'a.txt'), 'one\ntwo\n')
+  const d = await collectDiff({ cwd: r.dir, scope: 'working-tree' })
+  assert.match(d.text, /^\+two$/m)
+  assert.doesNotMatch(d.text, /external-diff/)
 })

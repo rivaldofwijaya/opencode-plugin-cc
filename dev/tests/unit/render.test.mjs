@@ -116,14 +116,15 @@ test('renderDoctor prints the status table and gaps', () => {
   const out = renderDoctor({
     ok: false,
     binary: { ok: true, path: '/usr/local/bin/opencode', source: 'PATH' },
-    version: { ok: false, value: '1.0.0', floor: '1.2.0' },
-    auth: { ok: true, providers: ['openrouter'] },
+    version: { ok: false, value: '1.0.0', floor: '1.2.0', unsupportedFrom: '2.0.0' },
+    auth: { ok: null, providers: [], detail: 'checked only with the server' },
     model: { ok: false, value: null, source: null, path: null },
     server: { ok: true, detail: 'reachable' },
     gaps: ['version is too old', 'no default model'],
   })
   assert.match(out, /opencode doctor/)
   assert.match(out, /GAP.*version/)
+  assert.match(out, /-- .*auth .*checked only with the server/)
   assert.match(out, /version is too old/)
   assert.match(out, /\/usr\/local\/bin\/opencode/)
 })

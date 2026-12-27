@@ -1,74 +1,51 @@
-// Wire types for the opencode HTTP server, grounded in the captured
-// /global/event stream from a real opencode 1.18.13 run on 2026-08-04.
-// Documentation only — this file is never compiled or imported at runtime.
+// Wire types for the opencode 2 HTTP server, checked against opencode 2.6.7 on
+// 2026-12-27. The server publishes its full schema at GET /openapi.json; only the
+// parts this plugin uses are listed. Documentation only: never compiled or
+// imported at runtime.
 
+export interface PermissionRule {
+  action: string // tool or capability, such as read, edit, shell, question, or *
+  resource: string
+  effect: 'allow' | 'deny' | 'ask' // the last matching rule wins
+}
+export interface ModelRef { providerID: string; id: string; variant?: string }
+
+// POST /api/session. Responses wrap their payload in { data }.
 export interface SessionCreateRequest {
   title?: string
   agent?: string
-  parentID?: string
-  model?: { providerID: string; id: string; variant?: string }
-  permission?: Record<string, unknown>
+  model?: ModelRef
+  location?: { directory: string }
+  permissions?: PermissionRule[]
 }
-
 export interface Session {
   id: string
-  directory?: string
-  parentID?: string
-  title?: string
+  parentID?: string // set on subagent sessions
+  model?: ModelRef
+  outcome?: 'succeeded' | 'failed' | 'interrupted' // of the latest run
+  time: { created: number; updated: number; busy?: number; idle?: number }
 }
 
-export interface TextPartInput { type: 'text'; text: string }
-export interface FilePartInput { type: 'file'; url: string; mime?: string; filename?: string }
+// POST /api/session/:id/prompt returns once the message is queued.
+export interface PromptRequest { text: string; resume?: boolean }
 
-export interface PromptAsyncRequest {
-  parts: Array<TextPartInput | FilePartInput>
-  messageID?: string
-  agent?: string
-  model?: { providerID: string; modelID: string }
-  variant?: string
-  system?: string
-  tools?: Record<string, boolean>
-}
+// GET /api/event, as server-sent events.
+export interface Event<Type extends string, Data> { id: string; type: Type; created?: number; data: Data }
+interface InMessage { sessionID: string; assistantMessageID: string }
+interface StructuredError { type: string; message: string; status?: number }
 
-export interface EventPayload<T = Record<string, unknown>> {
-  id: string
-  type: string
-  properties: T
-}
-
-// Types observed in practice, in the order a job sees them:
-export type MessagePartDelta = EventPayload<{
+export type ServerConnected = Event<'server.connected', object>
+export type SessionCreated = Event<'session.created', { sessionID: string; parentID?: string }>
+export type ExecutionStarted = Event<'session.execution.started', { sessionID: string }>
+export type ExecutionSucceeded = Event<'session.execution.succeeded', { sessionID: string }>
+export type ExecutionFailed = Event<'session.execution.failed', { sessionID: string; error: StructuredError }>
+export type ExecutionInterrupted = Event<'session.execution.interrupted', {
   sessionID: string
-  messageID: string
-  partID: string
-  field: 'text'
-  delta?: string
+  reason: 'user' | 'shutdown' | 'superseded' | 'inactivity'
 }>
-export interface MessagePart {
-  id: string
-  messageID: string
-  sessionID: string
-  type: 'text' | 'reasoning' | 'step-finish' | 'tool'
-  text?: string
-  tokens?: { total?: number; input?: number; output?: number; reasoning?: number; cache?: Record<string, number> }
-  [key: string]: unknown
-}
-export type MessagePartUpdated = EventPayload<{
-  sessionID: string
-  time?: number
-  part: MessagePart
-}>
-export type MessageUpdated = EventPayload<{
-  sessionID: string
-  info: {
-    id: string
-    role: string
-    tokens?: { total?: number; input?: number; output?: number; reasoning?: number; cache?: Record<string, number> }
-    cost?: number
-  }
-}>
-export type SessionIdle = EventPayload<{ sessionID: string }>
-export type SessionError = EventPayload<{
-  sessionID: string
-  error?: { name?: string; message?: string; data?: { message?: string; [key: string]: unknown } }
-}>
+export type TextDelta = Event<'session.text.delta', InMessage & { ordinal: number; delta: string }>
+export type TextEnded = Event<'session.text.ended', InMessage & { ordinal: number; text: string }>
+export type ToolCalled = Event<'session.tool.called', InMessage & { id: string; input: object }>
+export type StepEnded = Event<'session.step.ended', InMessage & { tokens: { input: number; output: number } }>
+export type PermissionAsked = Event<'permission.asked', { id: string; sessionID: string; action: string; resources: string[] }>
+export type FormCreated = Event<'form.created', { form: { id: string; sessionID: string } }>

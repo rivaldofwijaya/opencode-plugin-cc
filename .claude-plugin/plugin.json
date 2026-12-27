@@ -1,9 +1,7 @@
 {
   "name": "opencode",
   "description": "Delegate code review and coding tasks to the opencode CLI from Claude Code.",
-  "version": "1.1.0",
-  "commands": "./commands",
-  "agents": "./agents",
-  "skills": "./skills",
+  "version": "2.0.0",
+  "author": { "name": "rivaldofwijaya" },
   "hooks": "./hooks/hooks.json"
 }

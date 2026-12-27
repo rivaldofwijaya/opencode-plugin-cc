@@ -163,6 +163,7 @@ export async function registerSession(ccSessionId, env = process.env) {
     ccSessionId,
     registeredAt: existing?.registeredAt ?? Date.now(),
     lastOpencodeSession: existing?.lastOpencodeSession ?? null,
+    lastGateFingerprint: existing?.lastGateFingerprint ?? null,
   })
 }
 
@@ -185,18 +186,29 @@ export async function knownSessions(env = process.env) {
     .sort()
 }
 
-export async function rememberOpencodeSession(ccSessionId, sessionID, env = process.env) {
+async function patchSession(ccSessionId, patch, env) {
   const path = sessionFile(ccSessionId, env)
   const record = (await readJson(path, null)) ?? {
     ccSessionId,
     registeredAt: Date.now(),
   }
-  record.lastOpencodeSession = sessionID
-  await writeJson(path, record)
+  await writeJson(path, { ...record, ...patch })
 }
+
+export const rememberOpencodeSession = (ccSessionId, sessionID, env = process.env) => (
+  patchSession(ccSessionId, { lastOpencodeSession: sessionID }, env)
+)
 
 export async function lastOpencodeSession(ccSessionId, env = process.env) {
   return (await readJson(sessionFile(ccSessionId, env), null))?.lastOpencodeSession ?? null
+}
+
+export const rememberGateFingerprint = (ccSessionId, fingerprint, env = process.env) => (
+  patchSession(ccSessionId, { lastGateFingerprint: fingerprint }, env)
+)
+
+export async function lastGateFingerprint(ccSessionId, env = process.env) {
+  return (await readJson(sessionFile(ccSessionId, env), null))?.lastGateFingerprint ?? null
 }
 
 export async function pruneStale(env = process.env) {

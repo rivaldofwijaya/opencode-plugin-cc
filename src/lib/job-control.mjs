@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { addRef, ensureBroker, releaseRef } from './broker-lifecycle.mjs'
 import { atomicWrite } from './fs.mjs'
+import { joinReplies } from './server.mjs'
 import { spawnDetached, terminate, isAlive, run, TERMINATE_GRACE_MS } from './process.mjs'
 import { jobDir } from './state.mjs'
 import { refsPath } from './broker-endpoint.mjs'
@@ -19,8 +20,8 @@ import {
 import { readJson } from './state.mjs'
 
 const RECONNECT_DELAYS_MS = [250, 500, 1000, 2000, 4000]
-// Providers can spend much longer than two seconds thinking; this bound is
-// for detecting a genuinely dead stream, not for interrupting a live model.
+// A quiet stream is reopened after this long. That only ends the job when the
+// server says the session is no longer running, so slow models are safe.
 const STREAM_IDLE_TIMEOUT_MS = 120_000
 // A positive finite integer OPENCODE_STREAM_IDLE_MS is a diagnostic/test
 // override; every other value deliberately falls back to the safe default.
@@ -30,6 +31,9 @@ export function streamIdleTimeoutMs(env = process.env) {
     ? configured
     : STREAM_IDLE_TIMEOUT_MS
 }
+// A finished subagent wakes its parent within milliseconds.
+const SUBAGENT_WAKE_MS = 1000
+const CONNECT_WAIT_MS = 5000
 const WORKER_HANDOFF_TIMEOUT_MS = 10_000
 const WORKER_FLAG = '--opencode-job-worker'
 const WORKER_MODULE = fileURLToPath(import.meta.url)
@@ -70,111 +74,68 @@ function errorText(error) {
   return message || name || String(error)
 }
 
-function eventErrorName(event) {
-  return event.properties?.error?.name
-    ?? event.properties?.error?.message
-    ?? 'UnknownError'
+// How a finished execution maps onto a job state, or null while it runs.
+export function classifyExecution(event) {
+  if (event.type === 'session.execution.succeeded') return { state: 'done', error: null }
+  if (event.type === 'session.execution.interrupted') {
+    const reason = event.data?.reason ?? 'unknown'
+    return reason === 'user'
+      ? { state: 'cancelled', error: 'interrupted' }
+      : { state: 'failed', error: `opencode stopped the run (${reason})` }
+  }
+  if (event.type === 'session.execution.failed') {
+    const { type = '', message } = event.data?.error ?? {}
+    const hint = /^provider\.(no-route|auth)/.test(type) ? '. Run /opencode:setup to check the model and its provider' : ''
+    return { state: 'failed', error: `${message || type || 'unknown error'}${hint}` }
+  }
+  return null
 }
 
-function eventErrorMessage(event) {
-  const message = event.properties?.error?.data?.message
-  return typeof message === 'string' && message ? message : eventErrorName(event)
-}
+export function createEventAccumulator(rootSessionID) {
+  const texts = new Map()
+  const steps = new Set()
+  const tools = new Set()
+  const tokens = { inputTokens: 0, outputTokens: 0 }
 
-export function classifySessionError(event) {
-  const name = eventErrorName(event)
+  const textParts = (messageID) => {
+    if (!texts.has(messageID)) texts.set(messageID, new Map())
+    return texts.get(messageID)
+  }
+
+  const apply = ({ type, data = {} }) => {
+    const step = `${data.sessionID}/${data.assistantMessageID}`
+    if (type === 'session.tool.called') tools.add(`${step}/${data.id}`)
+    if (type === 'session.step.ended' && !steps.has(step)) {
+      steps.add(step)
+      tokens.inputTokens += data.tokens?.input ?? 0
+      tokens.outputTokens += data.tokens?.output ?? 0
+    }
+    // A subagent's text reaches the user only through its parent's answer.
+    if (rootSessionID && data.sessionID !== rootSessionID) return
+    if (type === 'session.text.delta') {
+      const parts = textParts(data.assistantMessageID)
+      parts.set(data.ordinal, (parts.get(data.ordinal) ?? '') + (data.delta ?? ''))
+    }
+    if (type === 'session.text.ended') textParts(data.assistantMessageID).set(data.ordinal, data.text ?? '')
+  }
+
   return {
-    state: name === 'MessageAbortedError' ? 'cancelled' : 'failed',
-    error: eventErrorMessage(event),
+    apply,
+    resultText: () => joinReplies([...texts.values()].map((parts) => [...parts.values()].join(''))),
+    counters: () => ({ steps: steps.size, tools: tools.size, ...tokens }),
   }
 }
 
-export function createEventAccumulator() {
-  const messageRoles = new Map()
-  const parts = new Map()
-  const partOrder = []
-  const seenPartIds = new Set()
-  const deltas = new Map()
-  const tokenCounters = { inputTokens: 0, outputTokens: 0 }
+// Nobody is there to answer a question while a job runs.
+export const TASK_PERMISSIONS = [{ action: 'question', resource: '*', effect: 'deny' }]
 
-  const rememberPart = (partID) => {
-    if (typeof partID !== 'string' || !partID) return
-    if (seenPartIds.has(partID)) return
-    seenPartIds.add(partID)
-    partOrder.push(partID)
-  }
-
-  const apply = (event) => {
-    if (event.type === 'message.updated') {
-      const info = event.properties?.info
-      if (info?.id && info.role) messageRoles.set(info.id, info.role)
-      const tokens = info?.tokens
-      if (tokens) {
-        if (tokens.input !== undefined) tokenCounters.inputTokens = tokens.input
-        if (tokens.output !== undefined) tokenCounters.outputTokens = tokens.output
-      }
-    }
-
-    if (event.type === 'message.part.delta') {
-      const properties = event.properties ?? {}
-      rememberPart(properties.partID)
-      if (typeof properties.delta === 'string' && properties.partID) {
-        deltas.set(properties.partID, (deltas.get(properties.partID) ?? '') + properties.delta)
-      }
-    }
-
-    if (event.type === 'message.part.updated') {
-      const snapshot = event.properties?.part
-      if (snapshot?.id) {
-        rememberPart(snapshot.id)
-        parts.set(snapshot.id, snapshot)
-      }
-    }
-  }
-
-  const resultText = () => partOrder.map((partID) => {
-    const snapshot = parts.get(partID)
-    if (snapshot?.type !== 'text' || messageRoles.get(snapshot.messageID) !== 'assistant') return ''
-    if (Object.hasOwn(snapshot, 'text')) return typeof snapshot.text === 'string' ? snapshot.text : ''
-    return deltas.get(partID) ?? ''
-  }).join('')
-
-  const counters = () => {
-    let steps = 0
-    let tools = 0
-    for (const snapshot of parts.values()) {
-      if (snapshot.type === 'step-finish') steps += 1
-      // The live capture contains no tool part; this counter is retained for
-      // the protocol shape and must be verified by a future live run.
-      if (snapshot.type === 'tool') tools += 1
-    }
-    return {
-      steps,
-      tools,
-      inputTokens: tokenCounters.inputTokens,
-      outputTokens: tokenCounters.outputTokens,
-    }
-  }
-
-  return { apply, resultText, counters }
-}
-
-function promptBody({ prompt, system, agent, model, variant, tools }) {
-  const body = { parts: [{ type: 'text', text: prompt }] }
-  if (agent) body.agent = agent
-  if (variant) body.variant = variant
-  if (system) body.system = system
-  if (tools) body.tools = tools
-  if (model) {
-    const slash = String(model).indexOf('/')
-    if (slash > 0 && slash < String(model).length - 1) {
-      body.model = {
-        providerID: String(model).slice(0, slash),
-        modelID: String(model).slice(slash + 1),
-      }
-    }
-  }
-  return body
+// provider/model, with opencode's own optional #variant suffix.
+export function modelRef(model, variant) {
+  if (!model) return undefined
+  const [, providerID, id, suffix] = String(model).match(/^([^/]+)\/([^#]+)(?:#(.+))?$/) ?? []
+  if (!providerID) throw new Error(`invalid model ${JSON.stringify(String(model))}; expected provider/model form`)
+  const chosen = variant ?? suffix
+  return { providerID, id, ...(chosen ? { variant: chosen } : {}) }
 }
 
 async function validWorkerCwd(cwd) {
@@ -252,44 +213,123 @@ async function writeWorkerOwner(jobId, pid, workerToken, env) {
   )
 }
 
-function beginExecution({ broker, jobId, sessionID, promptOptions, env, releaseBrokerRef }) {
+function beginExecution({ broker, jobId, sessionID, prompt, env, releaseBrokerRef }) {
+  const { client } = broker
   let controller = null
   let terminal = null
   let persistence = Promise.resolve()
   let persistenceError = null
-  const accumulator = createEventAccumulator()
+  let promptID = null
+  let promptedAt = 0
+  let missedEvents = false
+  let attempt = 0
+  let settleTimer = null
+  const accumulator = createEventAccumulator(sessionID)
+  // The job's own session plus any subagent sessions opencode starts for it.
+  const family = new Set([sessionID])
+  const runningChildren = new Set()
+  let rootFinished = false
   const idleTimeoutMs = streamIdleTimeoutMs(env)
   let resolveConnected
   const connected = new Promise((resolve) => { resolveConnected = resolve })
-  let connectedOnce = false
 
   const settle = (result) => {
     if (terminal) return
+    clearTimeout(settleTimer)
     terminal = result
     controller?.abort()
   }
 
+  const fail = (error) => {
+    settle({ state: 'failed', error })
+    void client.abort(sessionID).catch(() => {})
+  }
+
+  // Subagents run in the background: the session can succeed while one is still
+  // working, and is woken again with its result. The job is over only once the
+  // session has finished, no subagent runs, and nothing wakes it.
+  const settleWhenQuiet = () => {
+    clearTimeout(settleTimer)
+    if (!rootFinished || runningChildren.size) return
+    if (family.size === 1) settle({ state: 'done', error: null })
+    else settleTimer = setTimeout(() => settle({ state: 'done', error: null }), SUBAGENT_WAKE_MS)
+  }
+
+  const track = (event, owner) => {
+    const isRoot = owner === sessionID
+    if (event.type === 'permission.asked') {
+      void client.replyPermission(owner, event.data.id, {
+        decision: 'reject',
+        message: 'This run is unattended, so nobody can approve this. Continue without it.',
+      }).catch((error) => fail(`could not answer a permission request: ${errorText(error)}`))
+    }
+    if (event.type === 'form.created') {
+      fail('opencode asked for input, which an unattended run cannot give')
+    }
+    if (event.type === 'session.execution.started') {
+      clearTimeout(settleTimer)
+      if (isRoot) rootFinished = false
+      else runningChildren.add(owner)
+    }
+    const outcome = classifyExecution(event)
+    if (!outcome) return
+    if (!isRoot) runningChildren.delete(owner)
+    else if (outcome.state === 'done') rootFinished = true
+    else {
+      settle(outcome)
+      void client.abort(sessionID).catch(() => {})
+      return
+    }
+    settleWhenQuiet()
+  }
+
+  // After a gap in the stream, ask the server where things stand.
+  const resync = async () => {
+    missedEvents = true
+    const [active, tree] = [await client.activeSessions(), await client.sessionTree(sessionID)]
+    for (const id of tree) family.add(id)
+    runningChildren.clear()
+    for (const id of tree) if (id !== sessionID && active.has(id)) runningChildren.add(id)
+    if (active.has(sessionID) || runningChildren.size) attempt = 0
+    rootFinished = false
+    if (active.has(sessionID)) return
+    const { outcome, time } = await client.session(sessionID)
+    // A resumed session still carries the outcome of its previous run.
+    if (!(time?.idle >= promptedAt)) return
+    if (outcome === 'failed') settle({ state: 'failed', error: 'the opencode run failed while the event stream was down' })
+    if (outcome === 'interrupted') settle({ state: 'cancelled', error: 'interrupted' })
+    if (outcome === 'succeeded') {
+      rootFinished = true
+      settleWhenQuiet()
+    }
+  }
+
   const consume = (async () => {
-    for (let attempt = 0; attempt <= RECONNECT_DELAYS_MS.length; attempt += 1) {
+    for (; attempt <= RECONNECT_DELAYS_MS.length; attempt += 1) {
       const currentController = new AbortController()
       controller = currentController
       let idleTimer = setTimeout(() => currentController.abort(), idleTimeoutMs)
-      let streamFailed = false
+      let lostError = null
       const refreshIdleTimer = () => {
         clearTimeout(idleTimer)
         idleTimer = setTimeout(() => currentController.abort(), idleTimeoutMs)
       }
 
       try {
-        await broker.client.events({
+        await client.events({
           signal: currentController.signal,
           onEvent: (event) => {
-            if (event.properties?.sessionID && event.properties.sessionID !== sessionID) return
-            refreshIdleTimer()
-            if (event.type === 'server.connected' && !connectedOnce) {
-              connectedOnce = true
+            if (event.type === 'server.connected') {
+              refreshIdleTimer()
               resolveConnected()
+              if (promptID) void resync().catch(() => currentController.abort())
+              return
             }
+            const data = event.data ?? {}
+            if (event.type === 'session.created' && family.has(data.parentID)) family.add(data.sessionID)
+            const owner = data.sessionID ?? data.form?.sessionID
+            if (!family.has(owner)) return
+            refreshIdleTimer()
 
             persistence = persistence.then(async () => {
               await appendEvent(jobId, event, env)
@@ -298,41 +338,37 @@ function beginExecution({ broker, jobId, sessionID, promptOptions, env, releaseB
               persistenceError = error
               settle({ state: 'failed', error: errorText(error) })
             })
-
-            if (event.type === 'session.idle') settle({ state: 'done', error: null })
-            if (event.type === 'session.error') {
-              settle(classifySessionError(event))
-            }
+            track(event, owner)
           },
         })
       } catch (error) {
-        streamFailed = true
-        if (!terminal && !persistenceError) {
-          if (attempt === RECONNECT_DELAYS_MS.length) {
-            settle({ state: 'failed', error: `event stream lost: ${errorText(error)}` })
-          } else {
-            await sleep(RECONNECT_DELAYS_MS[attempt])
-          }
-        }
+        lostError = error
       } finally {
         clearTimeout(idleTimer)
       }
 
       if (terminal || persistenceError) break
-      if (!streamFailed && attempt < RECONNECT_DELAYS_MS.length) {
-        await sleep(RECONNECT_DELAYS_MS[attempt])
+      if (attempt >= RECONNECT_DELAYS_MS.length) {
+        settle({
+          state: 'failed',
+          error: lostError
+            ? `event stream lost: ${errorText(lostError)}`
+            : 'event stream ended before a terminal event',
+        })
+        break
       }
-    }
-
-    if (!terminal && !persistenceError) {
-      terminal = { state: 'failed', error: 'event stream ended before a terminal event' }
+      await sleep(RECONNECT_DELAYS_MS[attempt])
     }
 
     try {
       await persistence
+      let text = accumulator.resultText()
+      if (missedEvents) {
+        text = await client.assistantTextAfter(sessionID, promptID).catch(() => text) || text
+      }
       const latest = await readJob(jobId, env)
       const state = latest?.state === 'cancelled' ? 'cancelled' : terminal.state
-      await writeResult(jobId, accumulator.resultText(), env)
+      await writeResult(jobId, text, env)
       await releaseBrokerRef?.()
       return updateJob(jobId, {
         state,
@@ -347,16 +383,43 @@ function beginExecution({ broker, jobId, sessionID, promptOptions, env, releaseB
   })()
 
   const promptStarted = (async () => {
-    await Promise.race([connected, sleep(150)])
+    const giveUp = setTimeout(resolveConnected, CONNECT_WAIT_MS)
+    await connected
+    clearTimeout(giveUp)
     if (terminal) return
     try {
-      await broker.client.promptAsync(sessionID, promptBody(promptOptions))
+      const queued = await client.prompt(sessionID, { text: prompt })
+      promptedAt = queued.time?.created ?? 0
+      promptID = queued.id
     } catch (error) {
-      settle({ state: 'failed', error: errorText(error) })
+      settle({ state: 'failed', error: `could not send the prompt to the opencode server: ${errorText(error)}` })
     }
   })()
 
-  return { promptStarted, done: consume, cancel: () => settle({ state: 'cancelled', error: 'MessageAbortedError' }) }
+  return { promptStarted, done: consume, cancel: () => settle({ state: 'cancelled', error: 'interrupted' }) }
+}
+
+// The model, agent and permissions belong to the session, so a resumed one is
+// brought in line before it is prompted again.
+async function openSession(client, { resumeSessionID, title, cwd, agent, model, variant, permissions }) {
+  if (!resumeSessionID) {
+    const selected = modelRef(model, variant)
+    return (await client.createSession({
+      title,
+      permissions,
+      ...(cwd ? { location: { directory: cwd } } : {}),
+      ...(agent ? { agent } : {}),
+      ...(selected ? { model: selected } : {}),
+    })).id
+  }
+  const session = await client.session(resumeSessionID)
+  const selected = model
+    ? modelRef(model, variant)
+    : (variant && session.model ? { ...session.model, variant } : undefined)
+  await client.updateSession(resumeSessionID, { permissions })
+  if (agent) await client.selectAgent(resumeSessionID, agent)
+  if (selected) await client.selectModel(resumeSessionID, selected)
+  return resumeSessionID
 }
 
 async function writeWorkerRequest(jobId, request, env) {
@@ -421,12 +484,11 @@ export async function startJob({
   ccSessionId,
   verb,
   prompt,
-  system,
   agent,
   model,
   variant,
   cwd,
-  tools,
+  permissions = TASK_PERMISSIONS,
   resumeSessionID,
   meta,
   background = true,
@@ -455,18 +517,15 @@ export async function startJob({
     releaseBrokerRef = await holdBrokerRef(ccSessionId, env)
     onBrokerRefAcquired?.(releaseBrokerRef)
     const broker = await ensureBroker({ env })
-    const sessionID = resumeSessionID
-      ?? (await broker.client.createSession({
-        title: `claude-code ${verb}`,
-        ...(agent ? { agent } : {}),
-      })).id
+    const sessionID = await openSession(broker.client, {
+      resumeSessionID, title: `claude-code ${verb}`, cwd, agent, model, variant, permissions,
+    })
     await updateJob(job.id, { sessionID }, env)
     await rememberOpencodeSession(ccSessionId, sessionID, env)
 
-    const promptOptions = { prompt, system, agent, model, variant, tools }
     if (background) {
       const workerToken = randomBytes(24).toString('hex')
-      await writeWorkerRequest(job.id, { sessionID, workerToken, ...promptOptions }, env)
+      await writeWorkerRequest(job.id, { sessionID, workerToken, prompt }, env)
       let worker
       try {
         worker = await spawnWorker(job.id, cwd, env, workerToken, async (error) => {
@@ -491,7 +550,7 @@ export async function startJob({
     }
 
     const execution = beginExecution({
-      broker, jobId: job.id, sessionID, promptOptions, env, releaseBrokerRef,
+      broker, jobId: job.id, sessionID, prompt, env, releaseBrokerRef,
     })
     executionOwnsRef = true
     void execution.done.then(
@@ -516,10 +575,12 @@ export async function runForeground(opts) {
 export async function cancelJob(jobId, env = process.env, { ensureBrokerFn = ensureBroker } = {}) {
   const job = await readJob(jobId, env)
   if (!job) return 'unknown'
-  if (job.state !== 'running') return 'already-finished'
+  // A record already marked cancelled can still have a live worker behind it.
+  if (job.state !== 'running' && job.state !== 'cancelled') return 'already-finished'
 
-  await updateJob(jobId, { state: 'cancelled', endedAt: Date.now() }, env)
+  if (job.state === 'running') await updateJob(jobId, { state: 'cancelled', endedAt: Date.now() }, env)
   const workerToken = await ownedWorkerToken(job, env)
+  if (job.state === 'cancelled' && !workerToken) return 'already-finished'
   // Foreground ownership is proven by this process's in-memory start registry.
   // Background jobs need the worker-owner record, a live PID, and a matching command line.
   // If neither proof is available, durable cancellation remains authoritative
@@ -539,18 +600,9 @@ export async function cancelJob(jobId, env = process.env, { ensureBrokerFn = ens
   return 'cancelled'
 }
 
-export async function cancelAll(ccSessionId, env = process.env, { preserveLive = false } = {}) {
+export async function cancelAll(ccSessionId, env = process.env) {
   const cancelled = []
   for (const job of await listJobs(ccSessionId, env)) {
-    if (job.state !== 'running') continue
-    if (preserveLive) {
-      // SessionEnd records cancellation for its session without terminating a
-      // detached worker that may still be legitimate work. The worker's live
-      // PID holder keeps the broker protected until it releases itself.
-      await updateJob(job.id, { state: 'cancelled', endedAt: Date.now() }, env)
-      cancelled.push(job.id)
-      continue
-    }
     if (await cancelJob(job.id, env) === 'cancelled') cancelled.push(job.id)
   }
   return cancelled
@@ -587,7 +639,7 @@ async function runWorker(jobId, env, workerToken) {
       broker,
       jobId,
       sessionID: request.sessionID,
-      promptOptions: request,
+      prompt: request.prompt,
       env,
       releaseBrokerRef,
     })

@@ -46,7 +46,6 @@ async function sandbox() {
   }
   await mkdir(join(env.XDG_DATA_HOME, 'opencode'), { recursive: true })
   await mkdir(join(env.XDG_CONFIG_HOME, 'opencode'), { recursive: true })
-  await writeFile(join(env.XDG_DATA_HOME, 'opencode', 'auth.json'), '{"openrouter":{"type":"api","key":"k"}}')
   await writeFile(join(env.XDG_CONFIG_HOME, 'opencode', 'opencode.jsonc'), '{"model":"openrouter/x"}')
   return { env, home, transcript }
 }
@@ -80,7 +79,7 @@ async function stubbedPartialTransfer(s) {
       ensureBrokerFn: async () => ({
         client: {
           createSession: async () => ({ id: 'ses_stub' }),
-          promptAsync: async () => {},
+          prompt: async () => {},
         },
       }),
       rememberOpencodeSessionFn: rememberOpencodeSession,
@@ -109,7 +108,7 @@ async function stubbedSuccessfulTransfer(s, env) {
     ensureBrokerFn: async () => ({
       client: {
         createSession: async () => ({ id: 'ses_stub' }),
-        promptAsync: async () => {},
+        prompt: async () => {},
       },
     }),
     rememberOpencodeSessionFn: rememberOpencodeSession,
@@ -202,7 +201,7 @@ test('transfer --out remains an explicit caller-supplied path outside session co
     ensureBrokerFn: async () => ({
       client: {
         createSession: async () => ({ id: 'ses_out' }),
-        promptAsync: async () => {},
+        prompt: async () => {},
       },
     }),
     rememberOpencodeSessionFn: rememberOpencodeSession,

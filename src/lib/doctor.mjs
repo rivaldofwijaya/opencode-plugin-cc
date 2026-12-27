@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { resolveBinary, binaryVersion, meetsFloor, MIN_VERSION } from './opencode.mjs'
-import { listProviders, envProviderHints } from './credentials.mjs'
+import { resolveBinary, binaryVersion, isSupported, meetsFloor, MIN_VERSION, UNSUPPORTED_FROM } from './opencode.mjs'
+import { envProviderHints } from './credentials.mjs'
 import { resolveDefaultModel } from './config.mjs'
 import { ensureBroker, addRef, releaseRef } from './broker-lifecycle.mjs'
 import { baseUrlFor, readEndpoint } from './broker-endpoint.mjs'
@@ -8,6 +8,10 @@ import { isAlive } from './process.mjs'
 import { OpencodeClient } from './server.mjs'
 
 export const REVIEW_AGENT = 'general'
+
+// opencode answers with empty lists until it has loaded a project's config.
+const CATALOG_WAIT_MS = 8000
+const CATALOG_SETTLED_MS = 2000
 
 export class CompanionError extends Error {
   constructor(message, exitCode = 1) {
@@ -23,7 +27,7 @@ function initialReport() {
     ok: false,
     gaps: [],
     binary: { ok: false, path: null, source: null, error: null, detail: notChecked },
-    version: { ok: false, value: null, floor: MIN_VERSION, detail: notChecked },
+    version: { ok: false, value: null, floor: MIN_VERSION, unsupportedFrom: UNSUPPORTED_FROM, detail: notChecked },
     auth: { ok: false, providers: [], envHints: [], detail: notChecked },
     model: { ok: false, value: null, source: null, path: null, detail: notChecked },
     server: { ok: false, detail: notChecked, broker: brokerReport('not checked') },
@@ -85,28 +89,59 @@ function brokerReport(observation, location) {
   }
 }
 
-function agentNames(value) {
-  const entries = Array.isArray(value)
-    ? value
-    : (Array.isArray(value?.agents)
-        ? value.agents
-        : Object.entries(value ?? {}).map(([name, data]) => (
-          { name, ...(data && typeof data === 'object' ? data : {}) }
-        )))
-  return entries
-    .map((agent) => typeof agent === 'string' ? agent : agent?.name ?? agent?.id)
-    .filter((name) => typeof name === 'string' && name)
-}
+const bareModel = (model) => model?.split('#', 1)[0]
 
-async function serverAgents(broker) {
-  if (broker?.client?.agents) return agentNames(await broker.client.agents())
-  if (!broker?.baseUrl) throw new Error('broker did not provide a client or base URL for agent discovery')
-  const client = new OpencodeClient(broker.baseUrl, { password: broker.password })
-  return agentNames(await client.agents())
+async function readCatalog({ broker, cwd, reviewAgent, model }) {
+  const client = broker.client ?? new OpencodeClient(broker.baseUrl, { password: broker.password })
+  const wanted = bareModel(model)
+  const deadline = Date.now() + CATALOG_WAIT_MS
+  let previous = ''
+  let changedAt = Date.now()
+  while (true) {
+    const [agents, providers, models] = (await Promise.all([
+      client.agents(cwd), client.providers(cwd), client.models(cwd),
+    ])).map((entries) => Array.isArray(entries) ? entries : [])
+    const catalog = {
+      agents: agents.map((agent) => agent.id),
+      providers: providers.filter((provider) => provider.activation !== 'disabled').map((provider) => provider.id),
+      models: models.filter((entry) => entry.enabled !== false).map((entry) => `${entry.providerID}/${entry.id}`),
+    }
+    const complete = catalog.agents.includes(reviewAgent)
+      && (wanted ? catalog.models.includes(wanted) : catalog.providers.length > 0)
+    const current = JSON.stringify(catalog)
+    if (current !== previous) changedAt = Date.now()
+    previous = current
+    const settled = catalog.providers.length > 0 && Date.now() - changedAt >= CATALOG_SETTLED_MS
+    if (complete || settled || Date.now() >= deadline) return catalog
+    await new Promise((resolve) => setTimeout(resolve, 250))
+  }
 }
 
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error)
+}
+
+// opencode lists a provider only once it can use it: a login, a key in the
+// environment, its own config entry, or the free models that need neither.
+function checkProvider(report, { providers, models }) {
+  const model = bareModel(report.model.value)
+  const provider = model?.split('/', 1)[0]
+  const ok = provider ? providers.includes(provider) : providers.length > 0
+  report.auth = {
+    ...report.auth,
+    ok,
+    providers,
+    detail: ok
+      ? (provider ? `${provider} is ready to use` : `${providers.length} provider${providers.length === 1 ? '' : 's'} ready to use`)
+      : (provider ? `opencode has no usable ${provider} provider` : 'no usable provider'),
+  }
+  if (!ok) {
+    addGap(report, `${report.auth.detail}; its credentials or config entry are missing`)
+  } else if (model && !models.includes(model)) {
+    report.model.ok = false
+    report.model.detail = `${provider} does not offer ${model}`
+    addGap(report, `the default model ${model} is not offered by ${provider}`)
+  }
 }
 
 function addGap(report, gap) {
@@ -168,10 +203,9 @@ export async function runDoctor({
   ensureBrokerFn = ensureBroker,
   addRefFn = addRef,
   releaseRefFn = releaseRef,
-  listAgentsFn = async ({ broker }) => serverAgents(broker),
+  readCatalogFn = readCatalog,
   reviewAgent = REVIEW_AGENT,
   inspectBrokerFn = inspectBroker,
-  listProvidersFn = listProviders,
   envProviderHintsFn = envProviderHints,
   resolveDefaultModelFn = resolveDefaultModel,
 } = {}) {
@@ -196,33 +230,25 @@ export async function runDoctor({
 
     try {
       const value = await binaryVersion(report.binary.path, { env })
-      const ok = meetsFloor(value)
+      const ok = isSupported(value)
+      const problem = meetsFloor(value)
+        ? `is not supported yet; this plugin needs an opencode release from ${MIN_VERSION} up to, but not including, ${UNSUPPORTED_FROM} (OPENCODE_BIN can point at one)`
+        : `is older than the required ${MIN_VERSION}`
       report.version = {
+        ...report.version,
         ok,
         value,
-        floor: MIN_VERSION,
-        detail: ok ? `meets the required ${MIN_VERSION}` : `older than the required ${MIN_VERSION}`,
+        detail: ok ? `meets the required ${MIN_VERSION}` : `opencode ${value} ${problem}`,
       }
-      if (!ok) addGap(report, `opencode ${value} is older than the required ${MIN_VERSION}`)
+      if (!ok) addGap(report, report.version.detail)
     } catch (error) {
       report.version.detail = errorMessage(error)
       addGap(report, `could not read the opencode version: ${errorMessage(error)}`)
       return finish(report)
     }
 
-    try {
-      report.auth.providers = await listProvidersFn(env)
-      report.auth.envHints = await envProviderHintsFn(env)
-      report.auth.ok = report.auth.providers.length > 0
-      report.auth.detail = report.auth.ok
-        ? `${report.auth.providers.length} provider${report.auth.providers.length === 1 ? '' : 's'} configured`
-        : 'no providers configured'
-      if (!report.auth.ok) addGap(report, 'no opencode provider credentials are configured')
-    } catch (error) {
-      report.auth.detail = `could not inspect provider credentials: ${errorMessage(error)}`
-      addGap(report, `could not inspect opencode provider credentials: ${errorMessage(error)}`)
-      return finish(report)
-    }
+    // Only a running server knows which providers work, so null, not a gap.
+    report.auth = { ...report.auth, ok: null, envHints: await envProviderHintsFn(env), detail: 'checked only with the server' }
 
     try {
       const model = await resolveDefaultModelFn({ env, cwd })
@@ -244,7 +270,8 @@ export async function runDoctor({
       return finish(report)
     }
 
-    if (checkServer) {
+    // An unsupported server cannot pass; starting one only costs a timeout.
+    if (checkServer && report.version.ok) {
       let observed
       let broker
       let referenceHeld = false
@@ -261,7 +288,9 @@ export async function runDoctor({
         const location = brokerLocation(broker, observed)
         const observation = observed?.state ?? 'not observed'
         const observationDetail = observed?.detail ? ` (${observed.detail})` : ''
-        const availableAgents = await listAgentsFn({ broker, env })
+        const catalog = await readCatalogFn({ broker, cwd, reviewAgent, model: report.model.value })
+        checkProvider(report, catalog)
+        const availableAgents = catalog.agents
         const reviewAgentAvailable = availableAgents.includes(reviewAgent)
         report.server = {
           ok: reviewAgentAvailable,
@@ -346,7 +375,7 @@ export async function runDoctor({
 
 export function requireReady(report, { need = ['binary', 'version', 'auth', 'model'] } = {}) {
   for (const key of need) {
-    if (report[key]?.ok) continue
+    if (report[key]?.ok || (key === 'auth' && report.auth?.ok === null)) continue
     const gap = report.gaps[0] ?? `the ${key} check did not pass`
     throw new CompanionError(`opencode is not ready: ${gap}. Run /opencode:setup.`)
   }

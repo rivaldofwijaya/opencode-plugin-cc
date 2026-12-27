@@ -1,9 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { run, terminate, isAlive } from '../../../src/lib/process.mjs'
 import { spawnTracked } from '../helpers/process-cleanup.mjs'
@@ -96,59 +93,17 @@ async function collectEvents(response, stop) {
 
 test('fixture reports a version', async () => {
   const r = await run(bin, ['--version'])
-  assert.equal(r.stdout.trim(), '1.18.11')
+  assert.equal(r.stdout.trim(), '2.6.7')
 })
 
 test('fixture honours the old-version fault', async () => {
   const r = await run(bin, ['--version'], { env: { ...process.env, FAKE_OPENCODE_FAULT: 'old-version' } })
-  assert.equal(r.stdout.trim(), '1.17.0')
+  assert.equal(r.stdout.trim(), '2.6.6')
 })
 
 test('fixture lists models', async () => {
   const r = await run(bin, ['models'], { env: { ...process.env, FAKE_OPENCODE_MODELS: 'a/b,c/d' } })
   assert.deepEqual(r.stdout.trim().split('\n'), ['a/b', 'c/d'])
-})
-
-test('fixture auth list reads providers from auth.json', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'opencode-plugin-cc-fixture-'))
-  const dataHome = join(root, 'data')
-  const authPath = join(dataHome, 'opencode', 'auth.json')
-  await mkdir(join(dataHome, 'opencode'), { recursive: true })
-  await writeFile(authPath, JSON.stringify({ anthropic: { type: 'api', key: 'a' }, openai: { type: 'api', key: 'b' } }))
-
-  try {
-    const r = await run(bin, ['auth', 'list'], {
-      env: {
-        ...process.env,
-        HOME: root,
-        XDG_DATA_HOME: dataHome,
-        FAKE_OPENCODE_PROVIDERS: 'wrong-provider',
-      },
-    })
-    assert.match(r.stdout, /anthropic/)
-    assert.match(r.stdout, /openai/)
-    assert.doesNotMatch(r.stdout, /wrong-provider/)
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
-test('fixture can use provider env as an override when auth.json is absent', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'opencode-plugin-cc-fixture-'))
-  try {
-    const r = await run(bin, ['auth', 'list'], {
-      env: {
-        ...process.env,
-        HOME: root,
-        XDG_DATA_HOME: join(root, 'data'),
-        FAKE_OPENCODE_PROVIDERS: 'openrouter,google',
-      },
-    })
-    assert.match(r.stdout, /openrouter/)
-    assert.match(r.stdout, /google/)
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
 })
 
 test('fixture gives identical results for space and equals-valued serve flags', { skip: !loopbackAvailable }, async (t) => {
@@ -167,8 +122,8 @@ test('fixture gives identical results for space and equals-valued serve flags', 
     try {
       const listening = await waitForServer(child)
       assert.deepEqual(listening, { hostname: '0.0.0.0', port })
-      const doc = await fetch(`http://127.0.0.1:${port}/doc`)
-      results.push({ status: doc.status, body: await doc.json() })
+      const doc = await fetch(`http://127.0.0.1:${port}/api/info`)
+      results.push({ status: doc.status, version: (await doc.json()).version })
     } finally {
       await terminate(child.pid)
       assert.equal(isAlive(child.pid), false)
@@ -185,70 +140,35 @@ test('fixture does not silently ignore an equals-form port value', async () => {
   assert.match(r.stderr, /ERR_SOCKET_BAD_PORT/)
 })
 
-test('fixture serve answers /doc and replays typed SSE events', { skip: !loopbackAvailable }, async (t) => {
+async function prompted(base) {
+  const post = (path, body) => fetch(base + path, { method: 'POST', body: JSON.stringify(body) }).then((r) => r.json())
+  const eventResponse = await fetch(`${base}/api/event`)
+  const session = (await post('/api/session', { title: 't' })).data
+  const queued = (await post(`/api/session/${session.id}/prompt`, { text: 'review' })).data
+  assert.equal(queued.id, 'msg_fake_user')
+  return collectEvents(eventResponse, (event) => event.type === 'session.execution.succeeded')
+}
+
+test('fixture serve answers /api/info and replays typed SSE events', { skip: !loopbackAvailable }, async (t) => {
   const child = spawnTracked(t, bin, ['serve', '--port', '0', '--hostname', '127.0.0.1'], {
     stdio: ['ignore', 'pipe', 'pipe'],
   })
 
   try {
-    const port = await waitForPort(child)
-    const base = `http://127.0.0.1:${port}`
-    const doc = await fetch(`${base}/doc`)
-    assert.equal(doc.status, 200)
-    assert.deepEqual((await doc.json()).openapi, '3.0.0')
+    const base = `http://127.0.0.1:${await waitForPort(child)}`
+    assert.equal((await (await fetch(`${base}/api/info`)).json()).pid, child.pid)
 
-    const eventResponse = await fetch(`${base}/global/event`)
-    assert.equal(eventResponse.status, 200)
-    const sessionResponse = await fetch(`${base}/session`, { method: 'POST' })
-    assert.equal(sessionResponse.status, 200)
-    const session = await sessionResponse.json()
-    const promptResponse = await fetch(`${base}/session/${session.id}/prompt_async`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ parts: [{ type: 'text', text: 'review' }] }),
-    })
-    assert.equal(promptResponse.status, 200)
-    assert.equal((await promptResponse.json()).messageID, 'msg_fake_1')
-
-    const events = await collectEvents(
-      eventResponse,
-      (event) => event.payload.type === 'session.idle',
-    )
-    const payloads = events.map((event) => event.payload)
-    const types = payloads.map((event) => event.type)
-    const userMessage = payloads.find(
-      (event) => event.type === 'message.updated' && event.properties.info.role === 'user',
-    )
-    const userPart = payloads.find(
-      (event) => event.type === 'message.part.updated' && event.properties.part.messageID === 'msg_fake_user',
-    )
-    const assistantMessage = payloads.find(
-      (event) => event.type === 'message.updated' && event.properties.info.role === 'assistant',
-    )
-    const reasoningDelta = payloads.find(
-      (event) => event.type === 'message.part.delta' && event.properties.partID === 'prt_fake_reasoning',
-    )
-    const reasoningPart = payloads.find(
-      (event) => event.type === 'message.part.updated' && event.properties.part.type === 'reasoning',
-    )
-    const textParts = payloads.filter(
-      (event) => event.type === 'message.part.updated' && event.properties.part.id === 'prt_fake_text',
-    )
-    const step = payloads.find(
-      (event) => event.type === 'message.part.updated' && event.properties.part.type === 'step-finish',
-    )
-    const finalMessage = payloads.at(-2)
-    assert.equal(userMessage.properties.info.id, 'msg_fake_user')
-    assert.equal(userPart.properties.part.type, 'text')
-    assert.equal(assistantMessage.properties.info.id, 'msg_fake_1')
-    assert.equal(reasoningDelta.properties.field, 'text')
-    assert.equal(reasoningDelta.properties.partID, 'prt_fake_reasoning')
-    assert.ok(payloads.indexOf(reasoningDelta) < payloads.indexOf(reasoningPart))
-    assert.equal(reasoningPart.properties.part.type, 'reasoning')
-    assert.deepEqual(textParts.map((event) => event.properties.part.text), ['', '{"findings":[{"file":"src/a.js","line":10,"severity":"high","confidence":"high","body":"Null deref."}]}'])
-    assert.equal(step.properties.part.tokens.output, 8)
-    assert.equal(finalMessage.type, 'message.updated')
-    assert.equal(payloads.at(-1).type, 'session.idle')
+    const events = await prompted(base)
+    const types = events.map((event) => event.type)
+    assert.equal(types[0], 'server.connected')
+    assert.equal(types[1], 'session.execution.started')
+    assert.equal(types.at(-1), 'session.execution.succeeded')
+    assert.ok(types.indexOf('session.reasoning.delta') < types.indexOf('session.text.delta'))
+    const answer = events.find((event) => event.type === 'session.text.ended').data
+    assert.equal(answer.sessionID, 'ses_fake_1')
+    assert.equal(JSON.parse(answer.text).findings[0].body, 'Null deref.')
+    const deltas = events.filter((event) => event.type === 'session.text.delta').map((event) => event.data.delta)
+    assert.equal(deltas.join(''), answer.text)
   } finally {
     await terminate(child.pid)
     assert.equal(isAlive(child.pid), false)
@@ -272,16 +192,8 @@ test('fixture malformed-json fault changes assistant text deltas', { skip: !loop
   })
 
   try {
-    const port = await waitForPort(child)
-    const base = `http://127.0.0.1:${port}`
-    const eventResponse = await fetch(`${base}/global/event`)
-    const session = await (await fetch(`${base}/session`, { method: 'POST' })).json()
-    await fetch(`${base}/session/${session.id}/prompt_async`, { method: 'POST' })
-    const events = await collectEvents(eventResponse, (event) => event.payload.type === 'session.idle')
-    const deltas = events
-      .map((event) => event.payload)
-      .filter((event) => event.type === 'message.part.delta')
-      .map((event) => event.properties.delta)
+    const events = await prompted(`http://127.0.0.1:${await waitForPort(child)}`)
+    const deltas = events.filter((event) => event.type === 'session.text.delta').map((event) => event.data.delta)
     assert.ok(deltas.includes('not json at all'))
   } finally {
     await terminate(child.pid)

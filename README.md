@@ -22,8 +22,8 @@ sends the work somewhere else instead.
 
 opencode runs as a separate process against whichever provider you configure, so
 the reviewer can be Claude, GPT, Gemini, DeepSeek, Qwen, or a model running
-locally under Ollama. It gets your diff and nothing else, so it is not reading
-the conversation that produced the code. Jobs can run in the background while
+locally under Ollama. It gets your diff and read-only access to the repository,
+not the conversation that produced the code. Jobs can run in the background while
 you keep working.
 
 ## At a glance
@@ -32,7 +32,7 @@ you keep working.
 |---|---|
 | **What it is** | A Claude Code plugin wrapping the opencode CLI |
 | **What it does** | Second-opinion code review, adversarial review, delegated coding tasks, conversation handoff |
-| **Needs** | opencode 1.18.0+, Node.js 22+, one model provider |
+| **Needs** | opencode 2.6.7 or newer 2.x, Node.js 22+, one model provider |
 | **Cost** | Whatever your chosen model charges. Free models work. |
 | **Platform** | Developed on macOS; tests run on Linux and macOS in CI |
 
@@ -51,10 +51,13 @@ you keep working.
 
 ## Requirements
 
-- [opencode](https://opencode.ai) 1.18.0 or newer, on your `PATH`
-  ([anomalyco/opencode](https://github.com/anomalyco/opencode))
+- [opencode](https://opencode.ai) 2.6.7 or a newer 2.x release on your `PATH`
+  ([anomalyco/opencode](https://github.com/anomalyco/opencode)). opencode 1 has a
+  different server API and is no longer supported. Set `OPENCODE_BIN` to use a
+  specific binary.
 - Node.js 22 or newer
-- Credentials for at least one model provider. `/opencode:setup` walks you
+- At least one model provider: a login, an API key in the environment, or a
+  local model. `/opencode:setup` walks you
   through it.
 
 ## Install
@@ -72,8 +75,9 @@ Then run setup once and follow what it asks for:
 
 It checks the binary, your credentials, the model, and the server, then stops
 at the first gap it finds and tells you how to close it. Re-run it any time; it
-is also the repair path. Your API key goes to opencode's own credential store;
-this plugin never reads it or asks you to paste it into the chat.
+is also the repair path. You log in with `opencode auth login` in your own
+terminal; this plugin checks which providers are configured and never asks you
+to paste a key into the chat.
 
 ## Commands
 
@@ -85,9 +89,21 @@ this plugin never reads it or asks you to paste it into the chat.
 /opencode:review --background
 ```
 
-Reviews the working tree by default, or a branch diff with `--base`. Findings
-come back ordered from critical down to info. Nothing is fixed; this is review
-only.
+Reviews your uncommitted changes. If the branch is ahead of its base (its
+upstream, `main`, or `master`, or whatever `--base` names), its commits are
+included too. `--scope working-tree` leaves the commits out. Findings come back
+ordered from critical down to info. Nothing is fixed; this is review only.
+
+The reviewing model can only read and search inside the repository. It cannot
+edit, run commands, use the network, or open `.env` files, whatever the
+repository's own opencode config allows.
+
+> **Note:** untracked files under 64 KB are sent in full unless `.gitignore`
+> covers them. Check for a stray `.env` first.
+
+> **Reviewing code you do not trust:** opencode itself loads a project's config,
+> so plugins in its `.opencode/` folder and MCP servers it declares do run. Start
+> Claude Code with `OPENCODE_DISABLE_PROJECT_CONFIG=1` to turn that off.
 
 ### Argue with your change
 
@@ -114,6 +130,9 @@ stuck in a loop, or when you want a different model to attempt the work. If you
 have a recent opencode thread it asks whether to continue it or start fresh;
 pass `--resume` or `--fresh` to skip the question. Output comes back verbatim.
 
+Nobody is there to answer opencode while it works, so anything your opencode
+config marks `ask` is refused and the model carries on without it.
+
 ### Move the conversation over
 
 ```
@@ -121,7 +140,8 @@ pass `--resume` or `--fresh` to skip the question. Output comes back verbatim.
 ```
 
 One-way export of the current conversation into a new opencode session, for when
-you want to continue in opencode itself. Work done there does not come back.
+you want to continue in opencode itself. No model runs until you open that
+session and send a message. Work done there does not come back.
 
 > **Note:** transfer performs no redaction. Whatever is in the transcript,
 > including anything sensitive, is sent to opencode.
@@ -135,9 +155,10 @@ you want to continue in opencode itself. Work done there does not come back.
 /opencode:cancel --all
 ```
 
-Background jobs outlive the command that started them. `status` is scoped to the
-current Claude Code session; `cancel` kills the worker process, not just the
-record.
+Background jobs outlive the command, and the session, that started them. `status`
+and `cancel` are scoped to one Claude Code session, so resume that session to
+reach its jobs. `cancel` stops the opencode session, any subagents it started,
+and the worker process.
 
 ## Typical flows
 
@@ -168,8 +189,9 @@ record.
 /opencode:setup --gate off
 ```
 
-With the gate on, opencode reviews your change whenever Claude Code finishes a
-turn, and blocks on critical or high findings. Off by default.
+With the gate on, opencode reviews your uncommitted changes when Claude Code
+finishes a turn that altered them, and blocks once on critical or high findings.
+Each review spends tokens and can add up to about two minutes. Off by default.
 
 ## Choosing a model
 
@@ -204,7 +226,7 @@ Claude Code transcript.
 
 ### Can I use it with a local model?
 
-Yes. Point opencode at Ollama during `/opencode:setup` and everything runs on
+Yes. `/opencode:setup` can point opencode at Ollama, and then everything runs on
 your machine.
 
 ### Does it work on Linux or Windows?
@@ -223,7 +245,7 @@ output back into your Claude Code session.
 | Command | What it runs | Cost |
 |---|---|---|
 | `npm test` | Unit + integration against a fake opencode binary | free, no network |
-| `npm run test:isolated` | The real binary in a throwaway HOME with no credentials | free, no tokens |
+| `npm run test:isolated` | The real opencode binary in a throwaway HOME, driven by a scripted local model | free, no tokens |
 | `OPENCODE_LIVE=1 npm run test:live` | Review, adversarial review, task, the background job lifecycle, the tool counter, and transfer against real credentials | spends tokens |
 
 `npm test` is the suite to run on every change. The live suite is opt-in and
@@ -235,8 +257,7 @@ default model does not call tools reliably.
 
 - Developed and used on macOS. The hermetic suite runs on Linux in CI, but the
   plugin has not been exercised end to end against a real opencode server there.
-- If the event stream drops mid-job, the job is not re-fetched from the server,
-  so a small window of output can be lost.
+- Tested against opencode 2.6.7. Newer 2.x releases are accepted but may differ.
 
 ## License
 

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../../..', import.meta.url))
@@ -11,6 +11,12 @@ test('plugin manifest declares the opencode plugin', () => {
   assert.equal(m.name, 'opencode')
   assert.ok(m.description.length > 0)
   assert.equal(m.hooks, './hooks/hooks.json')
+  // Claude Code rejects the whole manifest if `agents` names a directory. Left
+  // out, the default agents/ folder is scanned.
+  for (const agent of [m.agents ?? []].flat()) {
+    assert.match(agent, /\.md$/)
+    assert.ok(existsSync(root + agent), agent)
+  }
 })
 
 test('marketplace entry points at this plugin', () => {

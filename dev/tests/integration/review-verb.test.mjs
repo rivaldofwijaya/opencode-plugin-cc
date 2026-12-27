@@ -10,6 +10,8 @@ import { createJob, listJobs, readJob, writeResult } from '../../../src/lib/trac
 import { jobDir } from '../../../src/lib/state.mjs'
 import { finishReview, prepareReview } from '../../../src/lib/review-job.mjs'
 import { reviewExitCode } from '../../../src/opencode-companion.mjs'
+import { REVIEW_PERMISSIONS } from '../../../src/lib/review-job.mjs'
+import { answer, failure } from '../helpers/events.mjs'
 
 const companion = fileURLToPath(new URL('../../../src/opencode-companion.mjs', import.meta.url))
 const fixture = fileURLToPath(new URL('../fixture-bin/opencode', import.meta.url))
@@ -42,7 +44,6 @@ async function repoSandbox(extra = {}, branch = 'main') {
   await mkdir(join(env.XDG_STATE_HOME), { recursive: true })
   await mkdir(join(env.XDG_DATA_HOME, 'opencode'), { recursive: true })
   await mkdir(join(env.XDG_CONFIG_HOME, 'opencode'), { recursive: true })
-  await writeFile(join(env.XDG_DATA_HOME, 'opencode', 'auth.json'), '{"openrouter":{"type":"api","key":"k"}}')
   await writeFile(join(env.XDG_CONFIG_HOME, 'opencode', 'opencode.jsonc'), '{"model":"openrouter/x"}')
   const git = (...a) => run('git', a, { cwd: repo, env })
   await git('init', '-b', branch)
@@ -61,34 +62,7 @@ async function configureScript(sandbox, events) {
 }
 
 async function configureResponse(sandbox, response) {
-  await configureScript(sandbox, [
-    {
-      type: 'message.updated',
-      properties: { info: { id: 'msg_fake_1', role: 'assistant' } },
-    },
-    {
-      type: 'message.part.updated',
-      properties: {
-        part: { id: 'prt_fake_text', messageID: 'msg_fake_1', type: 'text' },
-      },
-    },
-    {
-      type: 'message.part.delta',
-      properties: {
-        messageID: 'msg_fake_1',
-        partID: 'prt_fake_text',
-        field: 'text',
-        delta: response,
-      },
-    },
-    {
-      type: 'message.part.updated',
-      properties: {
-        part: { id: 'prt_fake_text', messageID: 'msg_fake_1', type: 'text', text: response },
-      },
-    },
-    { type: 'session.idle', properties: {} },
-  ])
+  await configureScript(sandbox, answer(response))
 }
 
 async function workerRequest(jobId, env) {
@@ -160,7 +134,7 @@ test('review-size reports a git failure as a reported gap', async () => {
   await configureGitFailure(s, 'status')
   const r = await cli(s.env, s.repo, ['review-size', '--json'])
   assert.equal(r.code, 1)
-  assert.match(r.stderr, /git status --short --untracked-files=all -z exited with code 42: forced status failure/)
+  assert.match(r.stderr, /git status --porcelain --untracked-files=all -z exited with code 42: forced status failure/)
   assert.equal(r.stdout, '')
 })
 
@@ -258,6 +232,7 @@ test('review refuses an empty scope without creating a job', async () => {
 
 test('review --background creates a retrievable job record', async (t) => {
   const s = await repoSandbox({ FAKE_OPENCODE_EVENT_DELAY_MS: '150' })
+  s.env.FAKE_OPENCODE_REQUEST_LOG = join(s.env.XDG_STATE_HOME, 'requests.jsonl')
   await writeFile(join(s.repo, 'a.js'), 'let x = 2\n')
   let jobId
   try {
@@ -271,7 +246,11 @@ test('review --background creates a retrievable job record', async (t) => {
     assert.equal(job.id, jobId)
     assert.equal(job.verb, 'review')
     assert.equal(job.meta.truncated, false)
-    assert.equal((await workerRequest(jobId, s.env)).agent, 'general')
+    const created = (await readFile(s.env.FAKE_OPENCODE_REQUEST_LOG, 'utf8')).split('\n').map((line) => line && JSON.parse(line))
+      .find((entry) => entry.type === 'session-create').body
+    assert.equal(created.agent, 'general')
+    assert.deepEqual(created.permissions, REVIEW_PERMISSIONS)
+    assert.deepEqual(created.permissions[0], { action: '*', resource: '*', effect: 'deny' })
     assert.match(r.stdout, /\/opencode:result/)
   } finally {
     await cleanupJob(jobId, s.env)
@@ -297,10 +276,7 @@ test('unparseable model output is raw and reports a gap', async (t) => {
 test('a dead review job reports its terminal failure instead of success', async (t) => {
   const s = await repoSandbox()
   await writeFile(join(s.repo, 'a.js'), 'let x = 4\n')
-  await configureScript(s, [{
-    type: 'session.error',
-    properties: { error: { name: 'ConfiguredFixtureFailure' } },
-  }])
+  await configureScript(s, failure('ConfiguredFixtureFailure'))
   const r = await cli(s.env, s.repo, ['review', '--wait'])
   if (skipBindFailure(t, r)) return
   assert.equal(r.code, 1)
@@ -468,3 +444,14 @@ test('review blocks with a setup pointer when no model is configured', async () 
   assert.match(r.stderr, /\/opencode:setup/)
   assert.deepEqual(await listJobs('cc-review', s.env), [])
 })
+
+for (const mode of ['--wait', '--background']) {
+  test(`review ${mode} reports a server that never becomes healthy as a gap`, async () => {
+    const s = await repoSandbox({ FAKE_OPENCODE_FAULT: 'port-bound' })
+    await writeFile(join(s.repo, 'a.js'), 'let x = 2\n')
+    const r = await cli(s.env, s.repo, ['review', mode])
+    assert.equal(r.code, 1)
+    assert.match(r.stderr, /^opencode broker unavailable: /)
+    assert.doesNotMatch(r.stderr, /\n\s+at /)
+  })
+}

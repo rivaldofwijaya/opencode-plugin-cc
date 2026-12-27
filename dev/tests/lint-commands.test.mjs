@@ -41,6 +41,21 @@ test('every companion verb named in a command or agent actually exists', async (
   }
 })
 
+test('every /opencode: command named in shipped text exists', async () => {
+  const commands = new Set((await readdir(root + 'commands')).map(f => f.replace(/\.md$/, '')))
+  const files = [root + 'README.md']
+  for (const dir of ['src', 'commands', 'agents', 'skills']) {
+    for (const entry of await readdir(root + dir, { recursive: true, withFileTypes: true })) {
+      if (entry.isFile() && /\.(mjs|md)$/.test(entry.name)) files.push(`${entry.parentPath}/${entry.name}`)
+    }
+  }
+  for (const file of files) {
+    for (const [, name] of (await readFile(file, 'utf8')).matchAll(/\/opencode:([a-z][a-z-]*)/g)) {
+      assert.ok(commands.has(name), `${file} names /opencode:${name}, which does not exist`)
+    }
+  }
+})
+
 test('quoted companion verb extraction catches drift', () => {
   const driftedCommand = 'Run node "${CLAUDE_PLUGIN_ROOT}/src/opencode-companion.mjs" review-with-typo'
   const verbs = extractCompanionVerbs(driftedCommand)
@@ -73,4 +88,11 @@ test('each command has YAML frontmatter with a description', async () => {
 test('the rescue command routes through the opencode-rescue subagent', async () => {
   const text = await readFile(root + 'commands/rescue.md', 'utf8')
   assert.match(text, /opencode-rescue/)
+})
+
+test('free text reaches the companion through a quoted heredoc, and keys never through chat', async () => {
+  for (const name of ['rescue', 'adversarial-review']) {
+    assert.match(await readFile(`${root}commands/${name}.md`, 'utf8'), /--stdin <<'[A-Z_]+'/, name)
+  }
+  assert.doesNotMatch(await readFile(root + 'commands/setup.md', 'utf8'), /--key/)
 })

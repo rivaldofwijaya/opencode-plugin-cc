@@ -570,7 +570,7 @@ test('startup health failure preserves records when broker identity is unavailab
     }
     assert.ok(error)
     assert.match(error.message, /records remain for repair/)
-    assert.match(error.message, /run \/opencode:repair again/)
+    assert.match(error.message, /run \/opencode:setup --repair again/)
     const endpoint = await readEndpoint(env)
     assert.ok(endpoint)
     assert.ok(await readJson(join(brokerDir(env), 'owner.json'), null))

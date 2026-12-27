@@ -8,8 +8,9 @@ import { isAlive, run } from '../../../src/lib/process.mjs'
 import { cancelJob } from '../../../src/lib/job-control.mjs'
 import { listJobs, readJob, readResult } from '../../../src/lib/tracked-jobs.mjs'
 import { readJson } from '../../../src/lib/state.mjs'
-import { refsPath } from '../../../src/lib/broker-endpoint.mjs'
-import { trackJobs } from '../helpers/process-cleanup.mjs'
+import { readEndpoint, refsPath } from '../../../src/lib/broker-endpoint.mjs'
+import { spawnTracked, trackJobs } from '../helpers/process-cleanup.mjs'
+import { failure, script as eventScript } from '../helpers/events.mjs'
 
 const companion = fileURLToPath(new URL('../../../src/opencode-companion.mjs', import.meta.url))
 const fixture = fileURLToPath(new URL('../fixture-bin/opencode', import.meta.url))
@@ -38,7 +39,6 @@ async function sandbox(extra = {}) {
   }
   await mkdir(join(env.XDG_DATA_HOME, 'opencode'), { recursive: true })
   await mkdir(join(env.XDG_CONFIG_HOME, 'opencode'), { recursive: true })
-  await writeFile(join(env.XDG_DATA_HOME, 'opencode', 'auth.json'), '{"openrouter":{"type":"api","key":"k"}}')
   await writeFile(join(env.XDG_CONFIG_HOME, 'opencode', 'opencode.jsonc'), '{"model":"openrouter/x"}')
   return { env, home }
 }
@@ -222,7 +222,7 @@ test('task without --fresh continues the remembered session', async (t) => {
   const after = JSON.parse((await cli(s.env, s.home, ['task-resume-candidate', '--json'])).stdout)
   assert.equal(after.sessionID, before.sessionID)
   const added = (await requestLog(s)).slice(beforeRequests.length)
-  assert.deepEqual(added.map(request => request.type), ['prompt'])
+  assert.deepEqual(added.map(request => request.type), ['session-update', 'prompt'])
   assert.equal(added[0].sessionID, before.sessionID)
 })
 
@@ -390,10 +390,10 @@ test('task forwards model options without taking away write access', async (t) =
   const request = JSON.parse(await readFile(join(
     s.env.XDG_STATE_HOME, 'opencode-plugin-cc', 'jobs', jobId, 'worker.json',
   ), 'utf8'))
-  assert.equal(request.model, 'openrouter/custom')
-  assert.equal(request.variant, 'high')
-  assert.equal(Object.hasOwn(request, 'tools'), false)
-  assert.equal(Object.hasOwn(request, 'agent'), false)
+  const created = (await requestLog(s)).find((entry) => entry.type === 'session-create').body
+  assert.deepEqual(created.model, { providerID: 'openrouter', id: 'custom', variant: 'high' })
+  assert.deepEqual(created.permissions, [{ action: 'question', resource: '*', effect: 'deny' }])
+  assert.equal(Object.hasOwn(created, 'agent'), false)
   const openings = request.prompt.match(/<task-[0-9a-f]{32}>/g) ?? []
   const closings = request.prompt.match(/<\/task-[0-9a-f]{32}>/g) ?? []
   assert.equal(openings.length, 1)
@@ -420,7 +420,7 @@ test('an unavailable binary is a distinct reported gap', async () => {
 test('a completed task with no usable output reports a gap', async (t) => {
   const s = await sandbox()
   const script = join(s.home, 'empty-script.jsonl')
-  await writeFile(script, JSON.stringify({ type: 'session.idle', properties: {} }) + '\n')
+  await writeFile(script, eventScript([{ type: 'session.execution.succeeded', data: {} }]))
   const r = await cli({ ...s.env, FAKE_OPENCODE_SCRIPT: script }, s.home, ['task', '--wait', '--', 'silent'])
   if (skipBindFailure(t, r)) return
   assert.equal(r.code, 1)
@@ -440,7 +440,7 @@ test('an unavailable broker is a reported infrastructure gap', async (t) => {
 test('a failing job surfaces the error and a non-zero exit', async (t) => {
   const s = await sandbox()
   const script = join(s.home, 'script.jsonl')
-  await writeFile(script, JSON.stringify({ type: 'session.error', properties: { error: { name: 'ProviderAuthError' } } }) + '\n')
+  await writeFile(script, eventScript(failure('ProviderAuthError')))
   const r = await cli({ ...s.env, FAKE_OPENCODE_SCRIPT: script }, s.home, ['task', '--wait', '--', 'boom'])
   if (skipBindFailure(t, r)) return
   assert.equal(r.code, 1)
@@ -457,10 +457,7 @@ test('a failed background task leaves no worker or broker reference', async (t) 
   const s = await sandbox()
   trackJobs(t, s.env, 'cc-task')
   const script = join(s.home, 'background-failure.jsonl')
-  await writeFile(script, JSON.stringify({
-    type: 'session.error',
-    properties: { error: { name: 'ProviderAuthError' } },
-  }) + '\n')
+  await writeFile(script, eventScript(failure('ProviderAuthError')))
   const r = await cli({ ...s.env, FAKE_OPENCODE_SCRIPT: script }, s.home, [
     'task', '--background', '--', 'background boom',
   ])
@@ -501,22 +498,71 @@ test('a cancelled background task leaves no worker or broker reference', async (
   await assertNoBrokerRefs(s)
 })
 
-test('a timed-out background task leaves no worker or broker reference', async (t) => {
-  const s = await sandbox({ OPENCODE_STREAM_IDLE_MS: '250' })
+test('a background task whose server dies fails and leaves nothing behind', async (t) => {
+  const s = await sandbox({ FAKE_OPENCODE_EVENT_DELAY_MS: '60000' })
   trackJobs(t, s.env, 'cc-task')
-  const script = join(s.home, 'timeout-script.jsonl')
-  await writeFile(script, '')
-  const r = await cli({ ...s.env, FAKE_OPENCODE_SCRIPT: script }, s.home, [
-    'task', '--background', '--', 'time out',
-  ])
+  const r = await cli(s.env, s.home, ['task', '--background', '--', 'lose the server'])
   if (skipBindFailure(t, r)) return
   assert.equal(r.code, 0)
   const jobId = jobIdFrom(r)
   assert.ok(jobId)
+  const deadline = Date.now() + 10000
+  while (!(await requestLog(s)).some(entry => entry.type === 'prompt')) {
+    assert.ok(Date.now() < deadline, 'the task never prompted')
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  process.kill((await readEndpoint(s.env)).pid, 'SIGKILL')
 
   const job = await waitForTerminal(s, jobId, 25000)
   assert.equal(job.state, 'failed')
-  assert.match(job.error, /aborted|event stream|timed out/i)
+  assert.match(job.error, /event stream/)
   await waitForWorkerExit(job)
+  await assertNoBrokerRefs(s)
+})
+
+test('--stdin carries shell metacharacters to the model unchanged', async (t) => {
+  const s = await sandbox()
+  trackJobs(t, s.env, 'cc-task')
+  const text = 'don\'t "touch" `whoami` or $(whoami)\nsecond line --fresh'
+  const r = await run(process.execPath, [companion, 'task', '--background', '--stdin'], {
+    env: s.env, cwd: s.home, input: text, timeoutMs: 60000,
+  })
+  if (skipBindFailure(t, r)) return
+  assert.equal(r.code, 0, r.stderr)
+  const jobId = jobIdFrom(r)
+  const request = await readJson(join(s.env.XDG_STATE_HOME, 'opencode-plugin-cc', 'jobs', jobId, 'worker.json'))
+  assert.ok(request.prompt.includes(text))
+  await waitForTerminal(s, jobId)
+})
+
+test('--stdin rejects empty input and text arguments', async () => {
+  const s = await sandbox()
+  const empty = await cli(s.env, s.home, ['task', '--stdin'])
+  assert.equal(empty.code, 2)
+  assert.match(empty.stderr, /task text/)
+  const both = await cli(s.env, s.home, ['task', '--stdin', '--', 'text'])
+  assert.equal(both.code, 2)
+  assert.match(both.stderr, /cannot be combined/)
+})
+
+test('a terminated foreground task aborts its opencode session', async (t) => {
+  const s = await sandbox({ FAKE_OPENCODE_EVENT_DELAY_MS: '500' })
+  trackJobs(t, s.env, 'cc-task')
+  const child = spawnTracked(t, process.execPath, [companion, 'task', '--wait', '--', 'long'], { env: s.env, cwd: s.home })
+  child.ref() // spawnTracked detaches it, but this test waits for its exit
+  const exited = new Promise((resolve) => child.once('exit', resolve))
+  const deadline = Date.now() + 15000
+  while (!(await requestLog(s)).some(entry => entry.type === 'prompt')) {
+    if (child.exitCode !== null) return t.skip('the foreground task could not start')
+    assert.ok(Date.now() < deadline, 'the task never prompted')
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  child.kill('SIGTERM')
+  assert.equal(await exited, 1)
+  assert.ok((await requestLog(s)).some(entry => entry.type === 'abort'))
+  const [job] = await listJobs('cc-task', s.env)
+  assert.equal(job.state, 'cancelled')
   await assertNoBrokerRefs(s)
 })
