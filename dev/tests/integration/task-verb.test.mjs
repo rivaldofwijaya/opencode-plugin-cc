@@ -550,6 +550,7 @@ test('a terminated foreground task aborts its opencode session', async (t) => {
   const s = await sandbox({ FAKE_OPENCODE_EVENT_DELAY_MS: '500' })
   trackJobs(t, s.env, 'cc-task')
   const child = spawnTracked(t, process.execPath, [companion, 'task', '--wait', '--', 'long'], { env: s.env, cwd: s.home })
+  child.ref() // spawnTracked detaches it, but this test waits for its exit
   const exited = new Promise((resolve) => child.once('exit', resolve))
   const deadline = Date.now() + 15000
   while (!(await requestLog(s)).some(entry => entry.type === 'prompt')) {
